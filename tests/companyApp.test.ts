@@ -1,12 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { db } from './setup.js';
-import { makeCompany } from './factories.js';
+import { makeCompany, makeJob, systemRole } from './factories.js';
 import {
   checkSimulation,
   companyReview,
   companyReviewQueue,
   createSimulation,
   deleteSimulation,
+  getSimulation,
   overview,
   retireSimulation,
   sentTests,
@@ -95,14 +96,18 @@ describe('writing a simulation', () => {
     expect((await listSimulations(me.id, {})).simulations).toHaveLength(0);
   });
 
-  it('needs a verified company and two tasks before it can be sent to be checked', async () => {
+  it('needs a verified company and at least one task before it can be sent to be checked', async () => {
     const pending = await makeCompany('Sample Pending Co', false);
     const draft = await createSimulation(pending.id, (await user('COMPANY')).id, DRAFT);
     await expect(submitSimulation(pending.id, draft.id)).rejects.toThrow('not verified');
 
     const company = await makeCompany('Sample Verified Co', true);
+    const none = await createSimulation(company.id, (await user('COMPANY')).id, { ...DRAFT, tasks: [] });
+    await expect(submitSimulation(company.id, none.id)).rejects.toThrow('Add a task');
+
+    // A single task is enough.
     const one = await createSimulation(company.id, (await user('COMPANY')).id, { ...DRAFT, tasks: [DRAFT.tasks[0]!] });
-    await expect(submitSimulation(company.id, one.id)).rejects.toThrow('at least two tasks');
+    expect((await submitSimulation(company.id, one.id)).status).toBe('SUBMITTED');
   });
 
   it('is checked by Apli.ai: sent back with a note, changed, then made live', async () => {
@@ -510,5 +515,77 @@ describe('internship offers', () => {
 
     const pending = await makeCompany('Sample Unverified Hirer', false);
     await expect(sendOffer(pending.id, author.id, offer(me.id))).rejects.toThrow('not verified');
+  });
+});
+
+describe('a new company getting set up', () => {
+  it('is walked through its page, a simulation, a job and its team, in that order', async () => {
+    const company = await makeCompany('Demo Setup Co');
+    const author = await user('COMPANY');
+    await db.companyMember.create({ data: { userId: author.id, companyId: company.id, roleId: (await systemRole('company.owner')).id } });
+    const next = async () => (await overview(company.id)).setup;
+
+    let s = await next();
+    expect(s.next).toBe('profile');
+    expect(s.steps.find((x) => x.key === 'profile')?.missing).toEqual(['logo', 'about']);
+
+    // A line of "about" is not a description.
+    await db.company.update({ where: { id: company.id }, data: { logoUrl: '/uploads/logo.png', about: 'We sell things.' } });
+    expect((await next()).next).toBe('profile');
+    await db.company.update({ where: { id: company.id }, data: { about: 'We build ledger tools for small shops and hire analysts who like tidy numbers and plain explanations.' } });
+    expect((await next()).next).toBe('simulation');
+
+    await createSimulation(company.id, author.id, DRAFT);
+    expect((await next()).next).toBe('job');
+
+    await makeJob(company.id, author.id);
+    s = await next();
+    expect(s.next).toBe('team');
+    expect(s.done).toBe(3);
+
+    await db.companyMember.create({ data: { userId: (await user('COMPANY')).id, companyId: company.id, roleId: (await systemRole('company.owner')).id } });
+    s = await next();
+    expect(s.next).toBeNull();
+    expect(s.done).toBe(s.total);
+  });
+});
+
+describe('pictures and videos on a simulation', () => {
+  const PIC = '/api/files/photo-0123456789abcdef01234567.png';
+  const CLIP = '/api/files/video-0123456789abcdef01234567.mp4';
+
+  it('keeps several, in order, on the simulation and on each task, with their explanations', async () => {
+    const company = await makeCompany('Demo Media Co');
+    const sim = await createSimulation(company.id, (await user('COMPANY')).id, {
+      ...DRAFT,
+      media: [
+        { kind: 'image', url: PIC, caption: 'The team at work' },
+        { kind: 'video', url: 'https://youtu.be/dQw4w9WgXcQ' },
+        { kind: 'video', url: CLIP, caption: '' },
+      ],
+      tasks: DRAFT.tasks.map((t, i) => (i === 0 ? { ...t, media: [{ kind: 'video' as const, url: CLIP, caption: 'How to read the sales sheet, column by column.' }] } : t)),
+    });
+
+    const back = await getSimulation(company.id, sim.id);
+    expect(back.media).toEqual([
+      { kind: 'image', url: PIC, caption: 'The team at work' },
+      { kind: 'video', url: 'https://youtu.be/dQw4w9WgXcQ' },
+      { kind: 'video', url: CLIP },
+    ]);
+    expect(back.tasks[0]!.media).toEqual([{ kind: 'video', url: CLIP, caption: 'How to read the sales sheet, column by column.' }]);
+    expect(back.tasks[1]!.media).toEqual([]);
+  });
+
+  it('refuses anything that is not our upload or a YouTube or Vimeo link', async () => {
+    const company = await makeCompany('Demo Media Co 2');
+    const author = (await user('COMPANY')).id;
+    for (const bad of [
+      { kind: 'image', url: 'https://elsewhere.example/picture.png' },
+      { kind: 'video', url: 'https://elsewhere.example/clip.mp4' },
+      { kind: 'image', url: CLIP },
+      { kind: 'video', url: '/api/files/../secret.mp4' },
+    ]) {
+      await expect(createSimulation(company.id, author, { ...DRAFT, media: [bad as never] })).rejects.toThrow();
+    }
   });
 });

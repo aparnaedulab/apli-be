@@ -3,8 +3,11 @@ import { prisma } from '../../lib/prisma.js';
 import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js';
 import { activeInterests } from '../students/lists.js';
 import { review, reviewQueue } from '../studentApp/studentApp.service.js';
+import { simulationOpens, stoppedAt } from './simulationDesk.js';
 import type { z } from 'zod';
 import { handInKindsSchema, inWords, pagesSchema, readHandInKinds, readPages, type Answers, type CheckPage } from './pages.js';
+import { readMedia, simulationMediaSchema, taskMediaSchema } from './media.js';
+import { fileTypesSchema, readFileTypes } from './fileTypes.js';
 
 /**
  * The company app: a company writes work simulations, sends them to Apli.ai
@@ -27,6 +30,7 @@ export interface SimulationInput {
   about?: string | null;
   coverUrl?: string | null;
   videoUrl?: string | null;
+  media?: z.input<typeof simulationMediaSchema>;
   field: string;
   level: WorkSimulationLevel;
   hours: number;
@@ -41,6 +45,10 @@ export interface SimulationInput {
     pages?: z.input<typeof pagesSchema>;
     /** How students may hand it in; all three when left out. */
     handInKinds?: z.input<typeof handInKindsSchema>;
+    /** Videos and pictures that explain the task. */
+    media?: z.input<typeof taskMediaSchema>;
+    /** Which files a hand-in may be; PDF and pictures when left out. */
+    fileTypes?: z.input<typeof fileTypesSchema>;
     minutes: number;
   }[];
 }
@@ -58,6 +66,8 @@ const taskRows = (input: SimulationInput) =>
     steps: t.steps ?? [],
     pages: pagesSchema.parse(t.pages ?? []),
     handInKinds: handInKindsSchema.parse(t.handInKinds ?? undefined),
+    media: taskMediaSchema.parse(t.media ?? []),
+    fileTypes: fileTypesSchema.parse(t.fileTypes ?? null),
     minutes: t.minutes,
   }));
 
@@ -68,6 +78,7 @@ const details = (input: SimulationInput) => ({
   about: input.about || null,
   coverUrl: input.coverUrl || null,
   videoUrl: input.videoUrl || null,
+  media: simulationMediaSchema.parse(input.media ?? []),
   field: input.field,
   level: input.level,
   hours: input.hours,
@@ -131,9 +142,10 @@ export async function overview(companyId: string) {
   ]);
   const simCount = (s: WorkSimulationStatus) => sims.find((x) => x.status === s)?._count ?? 0;
   const runCount = (...s: RunStatus[]) => runs.filter((x) => s.includes(x.status)).reduce((n, x) => n + x._count, 0);
-  const toReview = (await reviewQueue()).filter((r) => r.companyId === companyId);
+  const toReview = await companyReviewQueue(companyId);
   return {
     company,
+    setup: await setupSteps(companyId, sims.reduce((n, x) => n + x._count, 0)),
     simulations: {
       draft: simCount(WorkSimulationStatus.DRAFT) + simCount(WorkSimulationStatus.CHANGES_ASKED),
       submitted: simCount(WorkSimulationStatus.SUBMITTED),
@@ -149,11 +161,50 @@ export async function overview(companyId: string) {
     },
     waiting: toReview.slice(0, 5).map((r) => ({
       runId: r.runId,
+      candidateId: r.student.id,
       student: r.student.name,
       simulation: r.simulation.title,
       submittedAt: r.submittedAt,
     })),
   };
+}
+
+/**
+ * A new company's first steps, in the order that makes sense: the page
+ * students will read, a simulation for them to do, a job to apply to, and
+ * then the rest of the team. Worked out from the account itself, never
+ * ticked by hand, so it cannot claim something is done that is not.
+ */
+export type SetupKey = 'profile' | 'simulation' | 'job' | 'team';
+
+/** How much of "about" counts as describing the company, not a placeholder. */
+export const ABOUT_ENOUGH = 80;
+
+async function setupSteps(companyId: string, simulations: number) {
+  const [c, jobs, members, invites] = await Promise.all([
+    prisma.company.findUnique({ where: { id: companyId }, select: { logoUrl: true, about: true, headline: true } }),
+    prisma.job.count({ where: { companyId } }),
+    prisma.companyMember.count({ where: { companyId } }),
+    prisma.invite.count({ where: { companyId, acceptedAt: null, revokedAt: null } }),
+  ]);
+  const about = (c?.about ?? '').trim().length;
+  const profile = {
+    logo: Boolean(c?.logoUrl),
+    about: about >= ABOUT_ENOUGH,
+    headline: Boolean(c?.headline?.trim()),
+  };
+  const steps: { key: SetupKey; done: boolean; optional?: boolean; missing?: string[] }[] = [
+    {
+      key: 'profile',
+      done: profile.logo && profile.about,
+      missing: [!profile.logo && 'logo', !profile.about && 'about'].filter((x): x is string => Boolean(x)),
+    },
+    { key: 'simulation', done: simulations > 0 },
+    { key: 'job', done: jobs > 0 },
+    { key: 'team', done: members > 1 || invites > 0, optional: true },
+  ];
+  const next = steps.find((x) => !x.done)?.key ?? null;
+  return { steps, next, done: steps.filter((x) => x.done).length, total: steps.length };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -176,19 +227,37 @@ export async function listSimulations(companyId: string) {
       submittedAt: true,
       publishedAt: true,
       updatedAt: true,
-      _count: { select: { tasks: true } },
-      runs: { select: { status: true } },
+      tasks: { orderBy: { position: 'asc' }, select: { id: true, position: true, title: true } },
+      runs: {
+        select: { status: true, startedAt: true, lastActiveAt: true, submittedAt: true, done: { select: { taskId: true } }, review: { select: { stars: true } } },
+      },
     },
   });
-  return rows.map(({ runs, _count, ...r }) => ({
-    ...r,
-    tasks: _count.tasks,
-    students: {
-      working: runs.filter((x) => x.status === RunStatus.ACTIVE || x.status === RunStatus.NEEDS_WORK).length,
-      toReview: runs.filter((x) => x.status === RunStatus.IN_REVIEW).length,
-      verified: runs.filter((x) => x.status === RunStatus.COMPLETED).length,
-    },
-  }));
+  const opens = await simulationOpens(rows.map((r) => r.id));
+  return rows.map(({ runs, tasks, ...r }) => {
+    const stopped = stoppedAt(runs, tasks);
+    const waiting = runs.filter((x) => x.status === RunStatus.IN_REVIEW);
+    const stars = runs.flatMap((x) => (x.review ? [x.review.stars] : []));
+    return {
+      ...r,
+      tasks: tasks.length,
+      ...opens.get(r.id)!,
+      started: runs.length,
+      students: {
+        // Somebody quiet for two weeks has stopped, whatever their status says.
+        working: runs.filter((x) => x.status === RunStatus.ACTIVE || x.status === RunStatus.NEEDS_WORK || x.status === RunStatus.LEFT).length - stopped.count,
+        toReview: waiting.length,
+        verified: runs.filter((x) => x.status === RunStatus.COMPLETED).length,
+        stopped: stopped.count,
+      },
+      /** The task most of those who stopped never handed in. */
+      stoppedAt: stopped.at,
+      /** When the work that has waited longest was handed in. */
+      waitingSince: waiting.map((x) => x.submittedAt).sort((a, b) => Number(a) - Number(b))[0] ?? null,
+      rating: stars.length ? Math.round((stars.reduce((a, b) => a + b, 0) / stars.length) * 10) / 10 : null,
+      ratings: stars.length,
+    };
+  });
 }
 
 export async function getSimulation(companyId: string, id: string) {
@@ -202,6 +271,7 @@ export async function getSimulation(companyId: string, id: string) {
       about: true,
       coverUrl: true,
       videoUrl: true,
+      media: true,
       field: true,
       level: true,
       hours: true,
@@ -212,7 +282,7 @@ export async function getSimulation(companyId: string, id: string) {
       publishedAt: true,
       tasks: {
         orderBy: { position: 'asc' },
-        select: { id: true, position: true, title: true, brief: true, handIn: true, learn: true, steps: true, pages: true, handInKinds: true, minutes: true },
+        select: { id: true, position: true, title: true, brief: true, handIn: true, learn: true, steps: true, pages: true, handInKinds: true, media: true, fileTypes: true, minutes: true },
       },
     },
   });
@@ -220,7 +290,8 @@ export async function getSimulation(companyId: string, id: string) {
   return {
     ...sim,
     skills: list(sim.skills),
-    tasks: sim.tasks.map((t) => ({ ...t, learn: list(t.learn), steps: list(t.steps), pages: readPages(t.pages), handInKinds: readHandInKinds(t.handInKinds) })),
+    media: readMedia(sim.media),
+    tasks: sim.tasks.map((t) => ({ ...t, learn: list(t.learn), steps: list(t.steps), pages: readPages(t.pages), handInKinds: readHandInKinds(t.handInKinds), media: readMedia(t.media), fileTypes: readFileTypes(t.fileTypes) })),
     editable: EDITABLE.includes(sim.status),
   };
 }
@@ -271,7 +342,8 @@ export async function submitSimulation(companyId: string, id: string) {
   const sim = await own(companyId, id);
   if (!EDITABLE.includes(sim.status)) throw conflict('Only a draft can be sent to be checked.');
   const tasks = await prisma.workSimulationTask.count({ where: { simulationId: id } });
-  if (tasks < 2) throw badRequest('Add at least two tasks before sending it.');
+  // One task is enough; a simulation with none has nothing to do.
+  if (tasks < 1) throw badRequest('Add a task before sending it.');
   await prisma.workSimulation.update({
     where: { id },
     data: { status: WorkSimulationStatus.SUBMITTED, submittedAt: new Date() },
@@ -410,9 +482,9 @@ export async function sharedWithCompany(companyId: string) {
  * first: who, which test, which try of how many, the score, and every
  * answer written out beside the right one.
  */
-export async function sentTests(companyId: string) {
+export async function sentTests(companyId: string, candidateId?: string) {
   const sent = await prisma.workSimulationCheckAttempt.findMany({
-    where: { sentAt: { not: null }, run: { simulation: { companyId } } },
+    where: { sentAt: { not: null }, run: { simulation: { companyId }, ...(candidateId ? { candidateId } : {}) } },
     orderBy: { sentAt: 'desc' },
     take: 200,
     select: {
@@ -505,6 +577,7 @@ export async function simulationsToCheck() {
       about: true,
       coverUrl: true,
       videoUrl: true,
+      media: true,
       field: true,
       level: true,
       hours: true,
@@ -513,11 +586,11 @@ export async function simulationsToCheck() {
       company: { select: { id: true, name: true, status: true } },
       tasks: {
         orderBy: { position: 'asc' },
-        select: { position: true, title: true, brief: true, handIn: true, learn: true, steps: true, pages: true, handInKinds: true, minutes: true },
+        select: { position: true, title: true, brief: true, handIn: true, learn: true, steps: true, pages: true, handInKinds: true, media: true, fileTypes: true, minutes: true },
       },
     },
   });
-  return rows.map((r) => ({ ...r, skills: list(r.skills), tasks: r.tasks.map((t) => ({ ...t, learn: list(t.learn), steps: list(t.steps), pages: readPages(t.pages), handInKinds: readHandInKinds(t.handInKinds) })) }));
+  return rows.map((r) => ({ ...r, skills: list(r.skills), media: readMedia(r.media), tasks: r.tasks.map((t) => ({ ...t, learn: list(t.learn), steps: list(t.steps), pages: readPages(t.pages), handInKinds: readHandInKinds(t.handInKinds), media: readMedia(t.media), fileTypes: readFileTypes(t.fileTypes) })) }));
 }
 
 /** Makes it live, or sends it back to the company with a note. */

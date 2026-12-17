@@ -377,7 +377,7 @@ export async function invitableCompanies(q?: string) {
 /**
  * A bar, as one role states it. Null fields are criteria that role does not set.
  */
-interface Bar {
+export interface Bar {
   jobId: string;
   title: string;
   minCgpa: number | null;
@@ -390,7 +390,7 @@ interface Bar {
 }
 
 /** What a student is measured against, per role, straight off the Job. */
-function barsOf(
+export function barsOf(
   jobs: { job: Prisma.JobGetPayload<{ include: { courses: true; specialisations: true; gradYears: true } }> }[],
 ): Bar[] {
   const num = (v: Prisma.Decimal | null) => (v === null ? null : Number(v));
@@ -412,7 +412,7 @@ function barsOf(
   }));
 }
 
-type Student = {
+export type Student = {
   course: string | null;
   specialisation: string | null;
   graduationYear: number | null;
@@ -431,7 +431,7 @@ type Student = {
  * so a student with a percentage and no CGPA clears a role that accepts
  * either.
  */
-function missedBy(c: Student, bar: Bar): string[] {
+export function missedBy(c: Student, bar: Bar): string[] {
   const num = (v: Prisma.Decimal | null) => (v === null ? null : Number(v));
   const out: string[] = [];
 

@@ -19,7 +19,7 @@ import { prisma } from '../../lib/prisma.js';
 import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js';
 import { labelsFor } from '../jobs/job.options.js';
 import { hasShownWork } from './offers.js';
-import { SIMULATION_ROUND, VIDEO_ROUND } from './interviewProcess.service.js';
+import { processForJob, SIMULATION_ROUND, VIDEO_ROUND } from './interviewProcess.service.js';
 
 export type InviteStatus = 'PENDING' | 'ACCEPTED' | 'DECLINED' | 'WITHDRAWN' | 'REJECTED' | 'OFFERED';
 const OPEN: InviteStatus[] = ['PENDING', 'ACCEPTED'];
@@ -40,17 +40,24 @@ const ROUNDS = {
 
 export interface InviteInput {
   candidateId: string;
-  processId: string;
+  /** One of the company's processes - or a job, whose own rounds are used. */
+  processId?: string;
+  jobId?: string;
   role: string;
   message?: string;
+  /** When the first round happens, if that is already known. */
+  startsAt?: Date;
 }
 
 export async function sendInterviewInvite(companyId: string, sentById: string, input: InviteInput) {
   const company = await prisma.company.findUnique({ where: { id: companyId }, select: { status: true, name: true } });
   if (company?.status !== CompanyStatus.VERIFIED) throw forbidden('Your company is not verified yet, so it cannot invite students.');
+  if (input.startsAt) assertAhead(input.startsAt);
 
+  const processId = input.processId ?? (input.jobId ? await processForJob(companyId, sentById, input.jobId) : undefined);
+  if (!processId) throw badRequest('Choose an interview process.');
   const process = await prisma.interviewProcess.findFirst({
-    where: { id: input.processId, companyId },
+    where: { id: processId, companyId },
     include: { rounds: { orderBy: { order: 'asc' } } },
   });
   if (!process) throw notFound('Interview process not found.');
@@ -69,7 +76,7 @@ export async function sendInterviewInvite(companyId: string, sentById: string, i
   if (!candidate) throw notFound('Candidate not found.');
 
   const existing = await prisma.interviewInvite.findFirst({
-    where: { companyId, candidateId: input.candidateId, processId: input.processId, status: { in: OPEN } },
+    where: { companyId, candidateId: input.candidateId, processId, status: { in: OPEN } },
     select: { id: true },
   });
   if (existing) throw conflict('This student already has an open invite to this process.');
@@ -79,12 +86,13 @@ export async function sendInterviewInvite(companyId: string, sentById: string, i
       data: {
         companyId,
         candidateId: input.candidateId,
-        processId: input.processId,
+        processId,
         sentById,
         role: input.role,
         message: input.message || null,
         status: 'PENDING',
         currentRoundOrder: 1,
+        slots: input.startsAt ? { create: slotFrom(process.rounds[0]!, input.startsAt) } : undefined,
       },
     });
     // Inviting someone puts the process to use.
@@ -95,7 +103,7 @@ export async function sendInterviewInvite(companyId: string, sentById: string, i
         userId: candidate.userId,
         type: 'interview.invited',
         title: `Interview invite from ${company.name}`,
-        body: `${company.name} has invited you to interview for ${input.role}: ${n} round${n === 1 ? '' : 's'}. Open it to see the rounds and answer.`,
+        body: `${company.name} has invited you to interview for ${input.role}: ${n} round${n === 1 ? '' : 's'}. ${input.startsAt ? `The first is on ${whenText(input.startsAt)}. ` : ''}Open it to see the rounds and answer.`,
         link: '/student/interviews',
         payload: { inviteId: inv.id, companyId, role: input.role },
       },
@@ -104,6 +112,72 @@ export async function sendInterviewInvite(companyId: string, sentById: string, i
   });
 
   return getInviteForCompany(companyId, invite.id);
+}
+
+/* ── company: when a round happens ─────────────────────────────────────── */
+
+const whenText = (d: Date) =>
+  d.toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
+
+function assertAhead(startsAt: Date) {
+  if (startsAt.getTime() <= Date.now()) throw badRequest('Pick a time that has not passed yet.');
+}
+
+type Place = { order: number; isOnline: boolean; meetingLink: string | null; addressLine: string | null };
+const slotFrom = (r: Place, startsAt: Date) => ({
+  roundOrder: r.order,
+  startsAt,
+  isOnline: r.isOnline,
+  place: r.isOnline ? r.meetingLink : r.addressLine,
+});
+
+/** Rounds the student does in their own time: what the company sets is the last moment to finish. */
+const ownTime = (type: string) => type === VIDEO_ROUND || type === SIMULATION_ROUND;
+
+export interface SlotInput {
+  roundOrder: number;
+  startsAt: Date;
+  isOnline: boolean;
+  place?: string;
+  note?: string;
+}
+
+/** Sets or changes when and where one round happens, and tells the student. */
+export async function scheduleRound(companyId: string, inviteId: string, input: SlotInput) {
+  const inv = await ownedInvite(companyId, inviteId);
+  if (!OPEN.includes(inv.status as InviteStatus)) throw conflict('This interview is over, so there is nothing to schedule.');
+  const round = await prisma.interviewProcessRound.findFirst({ where: { processId: inv.processId, order: input.roundOrder } });
+  if (!round) throw notFound(`Round ${input.roundOrder} does not exist in this process.`);
+  if (input.roundOrder < inv.currentRoundOrder) throw conflict('That round is already done.');
+  assertAhead(input.startsAt);
+
+  const [before, company, student] = await Promise.all([
+    prisma.interviewSlot.findUnique({ where: { inviteId_roundOrder: { inviteId, roundOrder: input.roundOrder } } }),
+    prisma.company.findUniqueOrThrow({ where: { id: companyId }, select: { name: true } }),
+    prisma.candidate.findUniqueOrThrow({ where: { id: inv.candidateId }, select: { userId: true } }),
+  ]);
+  const data = { startsAt: input.startsAt, isOnline: input.isOnline, place: input.place || null, note: input.note || null };
+  const at = whenText(input.startsAt);
+  await prisma.$transaction([
+    prisma.interviewSlot.upsert({
+      where: { inviteId_roundOrder: { inviteId, roundOrder: input.roundOrder } },
+      create: { inviteId, roundOrder: input.roundOrder, ...data },
+      update: data,
+    }),
+    prisma.notification.create({
+      data: {
+        userId: student.userId,
+        type: 'interview.scheduled',
+        title: ownTime(round.type)
+          ? `${company.name}: finish “${round.name}” by ${at}`
+          : `${company.name} ${before ? 'changed your interview to' : 'set your interview for'} ${at}`,
+        body: `${round.name}, for ${inv.role}. Open it to see where.`,
+        link: '/student/interviews',
+        payload: { inviteId, roundOrder: input.roundOrder },
+      },
+    }),
+  ]);
+  return getInviteForCompany(companyId, inviteId);
 }
 
 /* ── company: list and read ────────────────────────────────────────────── */
@@ -123,25 +197,43 @@ const COMPANY_INCLUDE = {
   process: { include: { rounds: ROUNDS } },
   roundFeedbacks: { orderBy: { roundOrder: 'asc' } },
   videoAnswers: true,
+  slots: true,
   sentBy: { select: { fullName: true } },
 } satisfies Prisma.InterviewInviteInclude;
 
 type CompanyRow = Prisma.InterviewInviteGetPayload<{ include: typeof COMPANY_INCLUDE }>;
 
-export async function listInvitesForCompany(companyId: string) {
+export async function listInvitesForCompany(companyId: string, candidateId?: string) {
   const invites = await prisma.interviewInvite.findMany({
-    where: { companyId },
+    where: { companyId, ...(candidateId ? { candidateId } : {}) },
     orderBy: { createdAt: 'desc' },
     include: COMPANY_INCLUDE,
   });
   const label = await labelsFor(companyId);
-  return invites.map((i) => formatCompanyInvite(i, label));
+  const apps = await applicationsOf(companyId, invites);
+  return invites.map((i) => formatCompanyInvite(i, label, apps(i)));
 }
 
 export async function getInviteForCompany(companyId: string, id: string) {
   await ownedInvite(companyId, id);
   const inv = await prisma.interviewInvite.findUniqueOrThrow({ where: { id }, include: COMPANY_INCLUDE });
-  return formatCompanyInvite(inv, await labelsFor(companyId));
+  return formatCompanyInvite(inv, await labelsFor(companyId), (await applicationsOf(companyId, [inv]))(inv));
+}
+
+/** The application each invite is about: the student's own, for the job the process or the role names. */
+async function applicationsOf(companyId: string, invites: CompanyRow[]) {
+  const rows = invites.length
+    ? await prisma.application.findMany({
+        where: { candidateId: { in: invites.map((i) => i.candidateId) }, job: { companyId } },
+        orderBy: { appliedAt: 'desc' },
+        select: { id: true, candidateId: true, status: true, job: { select: { id: true, title: true, jobType: true } } },
+      })
+    : [];
+  return (i: CompanyRow) => {
+    const mine = rows.filter((a) => a.candidateId === i.candidateId);
+    const a = mine.find((x) => x.job.id === i.process.jobId) ?? mine.find((x) => x.job.title === i.role);
+    return a ? { id: a.id, status: a.status, jobId: a.job.id, jobType: a.job.jobType } : null;
+  };
 }
 
 /* ── company: record round feedback ───────────────────────────────────── */
@@ -237,6 +329,7 @@ const STUDENT_INCLUDE = {
   process: { include: { rounds: ROUNDS } },
   roundFeedbacks: { orderBy: { roundOrder: 'asc' } },
   videoAnswers: true,
+  slots: true,
 } satisfies Prisma.InterviewInviteInclude;
 
 /** Invites made to the student, open ones first. Withdrawn ones are not shown. */
@@ -326,7 +419,12 @@ function feedbacks(rows: CompanyRow['roundFeedbacks'], withNotes: boolean) {
   }));
 }
 
-function formatCompanyInvite(inv: CompanyRow, label: Label) {
+const slotView = (s: CompanyRow['slots'][number] | undefined, inside: boolean) =>
+  s ? { startsAt: s.startsAt, isOnline: s.isOnline, place: inside ? s.place : null, note: inside ? s.note : null } : null;
+
+type AboutApplication = { id: string; status: string; jobId: string; jobType: string } | null;
+
+function formatCompanyInvite(inv: CompanyRow, label: Label, application: AboutApplication) {
   const c = inv.candidate;
   const answers = new Map(inv.videoAnswers.map((a) => [a.questionId, a]));
   return {
@@ -337,6 +435,7 @@ function formatCompanyInvite(inv: CompanyRow, label: Label) {
     currentRoundOrder: inv.currentRoundOrder,
     createdAt: inv.createdAt,
     respondedAt: inv.respondedAt,
+    application,
     candidate: {
       id: inv.candidateId,
       name: c.user.fullName,
@@ -359,6 +458,8 @@ function formatCompanyInvite(inv: CompanyRow, label: Label) {
         isOnline: r.isOnline,
         meetingLink: r.meetingLink,
         addressLine: r.addressLine,
+        ownTime: ownTime(r.type),
+        slot: slotView(inv.slots.find((s) => s.roundOrder === r.order), true),
         questions: r.questions.map((q) => {
           const a = answers.get(q.id);
           return { id: q.id, text: q.text, answer: a ? { fileUrl: a.fileUrl, seconds: a.seconds, at: a.updatedAt } : null };
@@ -405,6 +506,8 @@ function formatStudentInvite(
           isOnline: r.isOnline,
           meetingLink: inside ? r.meetingLink : null,
           addressLine: inside ? r.addressLine : null,
+          ownTime: ownTime(r.type),
+          slot: slotView(inv.slots.find((s) => s.roundOrder === r.order), inside),
           simulation: sim ? { slug: sim.slug, title: sim.title } : null,
           /** A recorded interview: the questions and the student's own takes, for the round they are in. */
           video:

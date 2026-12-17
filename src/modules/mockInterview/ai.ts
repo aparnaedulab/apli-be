@@ -1,13 +1,11 @@
-import Anthropic from '@anthropic-ai/sdk';
-import { zodOutputFormat } from '@anthropic-ai/sdk/helpers/zod';
 import * as z from 'zod/v4';
-import { env } from '../../config/env.js';
+import { aiEnabled as anyAi, askJson } from '../../lib/ai.js';
 import { builtinFeedback, OFF_LIMITS, type AnswerInput, type Feedback } from './feedback.js';
 
 /**
  * AI feedback on a mock-interview answer, when the deployment has a key.
  *
- * Claude reviews the answer against a fixed rubric and returns the same shape
+ * The configured model (Edulab or Claude) reviews the answer against a fixed rubric and returns the same shape
  * the built-in rules do, so the screen does not care which answered. Only the
  * question and the answer text are sent - no name, college or contact detail.
  * Anything that goes wrong - no key, an error, a refusal, output that does not
@@ -44,36 +42,20 @@ Rules you must follow:
 - score is 0-100 for this answer as an interview answer.
 - betterOpening is a stronger first one or two sentences for the same answer, written in the student's voice, using only facts from their answer.`;
 
-let client: Anthropic | null = null;
+/** The live reviewer: one structured request to whichever model is set up. */
+export const aiReviewer: AiReviewer = (input) =>
+  askJson(
+    RUBRIC,
+    [
+      `Question type: ${input.question.type}`,
+      `Question: ${input.question.text}`,
+      `Answer (${input.mode === 'voice' ? 'speech transcript' : 'typed'}):`,
+      input.answer,
+    ].join('\n'),
+    AiShape,
+  );
 
-/** The live reviewer: one structured-output request to Claude. */
-export const claudeReviewer: AiReviewer = async (input) => {
-  client ??= new Anthropic({ apiKey: env.ANTHROPIC_API_KEY });
-  const response = await client.messages.parse({
-    model: env.MOCK_INTERVIEW_MODEL,
-    max_tokens: 16000,
-    system: RUBRIC,
-    output_config: { effort: 'low', format: zodOutputFormat(AiShape) },
-    messages: [
-      {
-        role: 'user',
-        content: [
-          `Question type: ${input.question.type}`,
-          `Question: ${input.question.text}`,
-          `Answer (${input.mode === 'voice' ? 'speech transcript' : 'typed'}):`,
-          input.answer,
-        ].join('\n'),
-      },
-    ],
-  });
-  // A declined request carries no usable output; treat it like any failure.
-  if (response.stop_reason === 'refusal') throw new Error('refused');
-  return response.parsed_output;
-};
-
-export function aiEnabled(): boolean {
-  return Boolean(env.ANTHROPIC_API_KEY);
-}
+export const aiEnabled = anyAi;
 
 /**
  * Feedback for an answer: AI when a reviewer is available and behaves,

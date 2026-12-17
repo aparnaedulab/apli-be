@@ -13,6 +13,7 @@ import {
   type AreaScores,
 } from './readiness.js';
 import { topicStats, wrongToRetry, type AttemptRow } from './spaced.js';
+import { DISCLAIMER, companiesFor, loadEvidence, measureAreas, nextStep, overall } from './measured.js';
 
 /**
  * Readiness and aptitude practice, over the database.
@@ -151,6 +152,18 @@ export async function readinessView(candidateId: string) {
     upcomingRounds(candidateId),
   ]);
 
+  // Measured from results, not from the self-check: what the score and the companies rest on.
+  const areas = measureAreas(await loadEvidence(candidateId));
+  const soon = upcoming.find((u) => u.daysUntil <= 7);
+  const measured = {
+    overall: overall(areas),
+    areas,
+    measuredCount: areas.filter((a) => a.score !== null).length,
+    next: nextStep(areas, soon ? { company: soon.company, to: '/student/prepare#rounds' } : null),
+    companies: await companiesFor(candidateId, areas),
+    disclaimer: DISCLAIMER,
+  };
+
   const history = checks.map((c) => {
     const scores = asScores(c.scores);
     return { at: c.createdAt, composite: composite(scores), scores };
@@ -169,6 +182,7 @@ export async function readinessView(candidateId: string) {
       accuracy: practice.attempts ? Math.round((practice.correct / practice.attempts) * 100) : null,
     },
     upcoming,
+    measured,
   };
 }
 

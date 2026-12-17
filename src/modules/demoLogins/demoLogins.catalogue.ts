@@ -54,6 +54,17 @@ export const SCENARIOS: DemoScenario[] = [
     situation: 'Read-only auditor at the university: can look at everything, change nothing.',
     tryThis: ['Open Students and Colleges', 'Notice that there is nothing to edit'],
   },
+  {
+    local: 'author',
+    group: 'University',
+    name: 'Meera Joshi',
+    situation: 'Content author for the platform test library: writes mock tests, cannot publish them, sees nothing else.',
+    tryThis: [
+      'Tests: make a mock test in Finance and add a few questions',
+      'Send it for publishing, then sign in as the super admin and publish it',
+      'Notice there is no other screen to open',
+    ],
+  },
 
   // --- Placement cell -------------------------------------------------------
   {

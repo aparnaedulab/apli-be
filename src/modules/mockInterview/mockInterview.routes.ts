@@ -6,7 +6,7 @@ import { badRequest, notFound } from '../../lib/errors.js';
 import { asyncHandler } from '../../middleware/errorHandler.js';
 import { requireCandidateId, requireRole } from '../../middleware/auth.js';
 import { requireModule } from '../tenants/tenant.context.js';
-import { aiEnabled, claudeReviewer, feedbackFor } from './ai.js';
+import { aiEnabled, aiReviewer, feedbackFor } from './ai.js';
 import type { Feedback } from './feedback.js';
 import { isRole, KINDS, questionsFor, ROLES, type InterviewKind, type Question, type RoleKey } from './questions.js';
 import { questionsForNewSession } from './bank.js';
@@ -156,7 +156,7 @@ mockInterviewRouter.post(
 
     const feedback = await feedbackFor(
       { question, answer: input.answer, durationSec: input.durationSec, mode: input.mode },
-      aiEnabled() ? claudeReviewer : null,
+      aiEnabled() ? aiReviewer : null,
     );
 
     await prisma.mockAnswer.create({

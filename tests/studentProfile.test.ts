@@ -666,6 +666,35 @@ describe('building a resume from the profile', () => {
     expect(after.resumeBuild).toEqual(before.resumeBuild);
   });
 
+  it('words a version for one role: its own headline, project wording and skills', async () => {
+    const { call, candidateId } = await filled();
+    const project = await db.project.findFirstOrThrow({ where: { candidateId } });
+
+    const res = await fetch(`http://127.0.0.1:${call.port}/candidate/resume/preview`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        headline: 'Analyst',
+        edits: { [project.id]: { title: 'Shuttleboard', lines: ['Halved waiting', 'Served commuters'] } },
+        skills: ['SQL', 'Cobol'],
+      }),
+    });
+    expect(res.status).toBe(200);
+    const text = textOf(Buffer.from(await res.arrayBuffer()));
+    expect(text).toContain('Analyst');
+    expect(text).toContain('Shuttleboard');
+    expect(text).toContain('Halved');
+    expect(text).toContain('commuters');
+    expect(text).not.toContain('tracker');
+    // Only skills the profile really lists, and only the ones chosen.
+    expect(text).toContain('SQL');
+    expect(text).not.toContain('Python');
+    expect(text).not.toContain('Cobol');
+
+    // The profile itself is untouched: the wording belongs to the version.
+    expect((await db.project.findUniqueOrThrow({ where: { id: project.id } })).title).toBe('Campus bus tracker');
+  });
+
   it('draws each layout differently, and remembers which was chosen', async () => {
     const { call, candidateId } = await filled();
 

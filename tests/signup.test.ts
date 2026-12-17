@@ -130,14 +130,18 @@ describe('open student sign-up', () => {
     expect(res.status).toBe(400);
   });
 
-  it('searches live colleges only, and only once two letters are typed', async () => {
+  it('searches live colleges only, once two letters are typed; before that it lists the partner colleges', async () => {
     const live = await makeTenant();
     const draft = await makeTenant('Hidden University', { status: 'DRAFT' });
     await makeCollege('Zephyr Institute of Science', live.id);
     await makeCollege('Zephyr Hidden College', draft.id);
     const call = app();
 
-    expect((await call('GET', '/public/colleges?q=z')).body.colleges).toEqual([]);
+    // One letter is not a search: it is the list of partner colleges, live ones only.
+    const partners = (await call('GET', '/public/colleges?q=z')).body.colleges as { name: string; source: string }[];
+    expect(partners.map((c) => c.name)).toContain('Zephyr Institute of Science');
+    expect(partners.map((c) => c.name)).not.toContain('Zephyr Hidden College');
+    expect(partners.every((c) => c.source === 'partner')).toBe(true);
     const found = (await call('GET', '/public/colleges?q=zephyr')).body.colleges as { name: string }[];
     expect(found.map((c) => c.name)).toEqual(['Zephyr Institute of Science']);
   });

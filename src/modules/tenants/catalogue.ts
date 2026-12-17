@@ -226,6 +226,16 @@ export const MODULES: ModuleDefinition[] = [
     phase: 2,
   },
 
+  {
+    key: 'compliance.grievances',
+    name: 'Grievance redressal',
+    summary: 'Students, companies and colleges raise grievances; set turnaround times, escalation to the university.',
+    category: 'compliance',
+    audience: ['student', 'college', 'company'],
+    status: 'live',
+    phase: 1,
+  },
+
   /* --- student development ------------------------------------------------ */
   {
     key: 'dev.readiness',
@@ -521,6 +531,7 @@ export const MODULE_SCREENS: Record<string, Partial<Record<Audience, string>>> =
   'compliance.reports': { college: 'reports' },
   'compliance.consent': { student: 'profile', college: 'batches' },
   'compliance.internships': { student: 'internships', college: 'internships', company: 'applicants' },
+  'compliance.grievances': { student: 'dashboard', college: 'dashboard', company: 'dashboard' },
 
   'dev.readiness': { student: 'prepare', college: 'reports' },
   'dev.aptitude': { student: 'prepare' },
@@ -595,6 +606,8 @@ const STARTER_MODULES = [
   'trust.tracker',
   'trust.whyNot',
   'compliance.consent',
+  // Every institution needs a way to raise a grievance and see it answered.
+  'compliance.grievances',
   // Virtual internships are what Apli.ai is for, so every plan has them.
   'proof.passport',
   'proof.simulations',

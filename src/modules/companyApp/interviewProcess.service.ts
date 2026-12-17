@@ -41,6 +41,8 @@ export async function listProcesses(companyId: string) {
     title: p.title,
     processType: p.processType,
     status: p.status,
+    /** Set when it runs a job's own rounds. */
+    jobId: p.jobId,
     roundCount: p._count.rounds,
     inviteCount: p._count.invites,
     updatedAt: p.updatedAt,
@@ -118,6 +120,82 @@ export async function createProcess(companyId: string, userId: string, data: Pro
     },
   });
   return getProcess(companyId, p.id);
+}
+
+/**
+ * The process an applicant for this job goes through: the job's own rounds.
+ * Made the first time somebody is invited; one the company already built
+ * under the job's name is taken as it is.
+ */
+export async function processForJob(companyId: string, userId: string, jobId: string) {
+  const job = await prisma.job.findFirst({
+    where: { id: jobId, companyId },
+    include: { rounds: { orderBy: { order: 'asc' } } },
+  });
+  if (!job) throw notFound('That job is not one of yours.');
+  const usable = { companyId, status: { not: 'ARCHIVED' }, rounds: { some: {} } };
+  const own = await prisma.interviewProcess.findFirst({ where: { ...usable, jobId }, select: { id: true } });
+  if (own) return own.id;
+  const named = await prisma.interviewProcess.findFirst({
+    where: { ...usable, jobId: null, title: job.title },
+    orderBy: { updatedAt: 'desc' },
+    select: { id: true },
+  });
+  if (named) {
+    await prisma.interviewProcess.update({ where: { id: named.id }, data: { jobId } });
+    return named.id;
+  }
+  if (!job.rounds.length) throw badRequest('This job has no rounds yet. Add them to the job, or pick another interview process.');
+
+  const num = (v: unknown, fallback: number) => (typeof v === 'number' && v >= 0 ? v : fallback);
+  const p = await prisma.interviewProcess.create({
+    data: {
+      companyId,
+      createdById: userId,
+      title: job.title,
+      processType: job.jobType === 'INTERNSHIP' ? 'INTERNSHIP' : 'HIRING',
+      status: 'ACTIVE',
+      jobId,
+      rounds: {
+        create: job.rounds.map((r, i) => {
+          const c = (r.config ?? {}) as Record<string, unknown>;
+          const asked = (Array.isArray(c.questions) ? c.questions : []) as { text?: string; hint?: string; type?: string }[];
+          const questions = asked.filter((q) => q.text?.trim());
+          const video = r.type === VIDEO_ROUND;
+          return {
+            order: i + 1,
+            name: r.name,
+            type: r.type,
+            isElimination: r.isElimination,
+            description: r.description,
+            isOnline: r.isOnline,
+            meetingLink: r.meetingLink,
+            addressLine: r.addressLine,
+            shortlistCount: r.shortlistCount,
+            durationMin: r.durationMin,
+            mode: r.mode,
+            simulationId: r.type === SIMULATION_ROUND && typeof c.simulationId === 'string' ? c.simulationId : null,
+            questionTimeSec: video ? num(c.answerTimeSec, 90) : null,
+            prepTimeSec: video ? num(c.prepTimeSec, 30) : null,
+            questions: video
+              ? {
+                  create: (questions.length ? questions : [{ text: 'Tell us about yourself and why you want this role.', type: 'intro' } as const]).map(
+                    (q: { text?: string; hint?: string; type?: string }, k) => ({
+                      order: k + 1,
+                      text: q.text!.trim(),
+                      hint: q.hint || null,
+                      type: q.type || 'behavioural',
+                    }),
+                  ),
+                }
+              : undefined,
+          };
+        }),
+      },
+    },
+    select: { id: true },
+  });
+  return p.id;
 }
 
 /** Update title / description / status. */

@@ -223,3 +223,140 @@ describe('the fences', () => {
     expect((await officer('GET', '/internships/college')).status).toBe(403);
   });
 });
+
+/* -------------------------------------------------------------------------- */
+/* The faculty mentor                                                          */
+/* -------------------------------------------------------------------------- */
+
+async function facultyMentorFor(collegeId: string, tenantId: string, name = 'Demo Faculty') {
+  const user = await db.user.create({
+    data: { email: `faculty-${Math.random()}@demo-college.example`, fullName: name, passwordHash: 'x', role: Role.CAMPUS },
+  });
+  await db.campusMember.create({ data: { userId: user.id, collegeId, roleId: (await systemRole('campus.mentor')).id } });
+  return { user, app: appFor({ userId: user.id, role: Role.CAMPUS, collegeId, tenantId }) };
+}
+
+const scores = { punctuality: 4, quality: 4, initiative: 3, communication: 5, learning: 4 };
+
+describe('the faculty mentor', () => {
+  it('follows an assigned internship: weeks, milestones, evaluations, and the college waits for them', async () => {
+    const w = await world();
+    const officer = await officerFor(w.college.id, w.tenant.id);
+    const mine = await facultyMentorFor(w.college.id, w.tenant.id);
+    const other = await facultyMentorFor(w.college.id, w.tenant.id, 'Other Faculty');
+
+    const id = (await w.student('POST', '/internships/mine', proposal(new Date(Date.now() - 30 * DAY), new Date(Date.now() + 30 * DAY)))).body.internship;
+    await officer('POST', `/internships/college/${id}/decision`, { approve: true });
+
+    // The college's team is who it can choose from, mentors marked as such.
+    const team = (await officer('GET', '/internships/college/mentors')).body.mentors;
+    expect(team.find((m: { userId: string }) => m.userId === mine.user.id)).toMatchObject({ isMentor: true, mentees: 0 });
+
+    // Before it is assigned, the mentor sees nothing.
+    expect((await mine.app('GET', '/internships/mentor')).body.internships).toEqual([]);
+    const assigned = await officer('PUT', `/internships/college/${id}/faculty-mentor`, { userId: mine.user.id });
+    expect(assigned.body.internship.facultyMentor).toMatchObject({ name: 'Demo Faculty' });
+    // Past two weeks with no evaluation: one is due.
+    expect(assigned.body.internship.evaluationDue).toBe(true);
+
+    // Only the assigned mentor sees it, and a mentor has none of the college's other powers.
+    expect((await mine.app('GET', '/internships/mentor')).body.internships).toHaveLength(1);
+    expect((await other.app('GET', '/internships/mentor')).body.internships).toEqual([]);
+    expect((await other.app('GET', `/internships/mentor/${id}`)).status).toBe(404);
+    expect((await mine.app('GET', '/internships/college')).status).toBe(403);
+    expect((await mine.app('POST', `/internships/college/${id}/complete`, {})).status).toBe(403);
+
+    // A week, with attendance; the mentor reads it.
+    const week = { weekOf: iso(new Date(Date.now() - 20 * DAY)), hours: 10, daysPresent: 4, summary: 'Built the cleaning script and wrote its tests.' };
+    expect((await w.student('POST', `/internships/mine/${id}/logs`, week)).status).toBe(201);
+    expect((await w.student('POST', `/internships/mine/${id}/logs`, { ...week, weekOf: iso(new Date(Date.now() - 13 * DAY)), daysPresent: 8 })).status).toBe(400);
+    let view = (await mine.app('GET', `/internships/mentor/${id}`)).body.internship;
+    expect(view.attendance).toEqual({ days: 4, weeks: 1, perWeek: 4 });
+    expect((await mine.app('POST', `/internships/mentor/${id}/logs/${view.logs[0].id}/review`, { note: 'Good.' })).body.internship.logs[0].reviewerNote).toBe('Good.');
+
+    // A milestone: set, handed in, sent back with a reason, handed in again, accepted.
+    view = (await mine.app('POST', `/internships/mentor/${id}/milestones`, { title: 'Project plan', dueDate: iso(new Date(Date.now() + 3 * DAY)) })).body.internship;
+    const ms = view.milestones[0].id;
+    expect(view.milestones[0].state).toBe('open');
+    expect((await mine.app('POST', `/internships/mentor/${id}/milestones/${ms}/review`, { accept: true })).status).toBe(409); // not handed in
+    await w.student('POST', `/internships/mine/${id}/milestones/${ms}/submit`, { note: 'Plan shared as a document link.' });
+    expect((await mine.app('POST', `/internships/mentor/${id}/milestones/${ms}/review`, { accept: false })).status).toBe(400); // needs a reason
+    view = (await mine.app('POST', `/internships/mentor/${id}/milestones/${ms}/review`, { accept: false, feedback: 'Add a timeline.' })).body.internship;
+    expect(view.milestones[0]).toMatchObject({ state: 'open', feedback: 'Add a timeline.' });
+    await w.student('POST', `/internships/mine/${id}/milestones/${ms}/submit`, { note: 'Added a week-by-week timeline.' });
+    view = (await mine.app('POST', `/internships/mentor/${id}/milestones/${ms}/review`, { accept: true })).body.internship;
+    expect(view.milestones[0].state).toBe('accepted');
+    // Another mentor cannot touch it.
+    expect((await other.app('POST', `/internships/mentor/${id}/evaluations`, { scores, note: 'Trying to evaluate a student who is not mine.' })).status).toBe(404);
+
+    // The college cannot close it before the faculty mentor has evaluated.
+    expect((await officer('POST', `/internships/college/${id}/complete`, {})).status).toBe(409);
+    expect((await mine.app('POST', `/internships/mentor/${id}/evaluations`, { scores: { ...scores, quality: 6 }, note: 'Out of range should be refused.' })).status).toBe(400);
+    view = (await mine.app('POST', `/internships/mentor/${id}/evaluations`, { scores, note: 'Steady, careful work. Speaks up in reviews.' })).body.internship;
+    expect(view.evaluations[0]).toMatchObject({ overall: 4, by: 'Demo Faculty' });
+    expect(view.evaluationDue).toBe(false);
+
+    // The student sees all of it.
+    const seen = (await w.student('GET', '/internships/mine')).body.internships[0];
+    expect(seen).toMatchObject({ facultyMentor: { name: 'Demo Faculty' }, evaluations: [{ overall: 4 }], milestones: [{ state: 'accepted' }] });
+    expect(seen.health.state).toBeDefined();
+
+    expect((await officer('POST', `/internships/college/${id}/complete`, {})).body.internship.status).toBe('COMPLETED');
+
+    // Each step told the other side.
+    const studentUser = (await db.internship.findUniqueOrThrow({ where: { id }, select: { candidate: { select: { userId: true } } } })).candidate.userId;
+    const titles = async (userId: string) =>
+      (await db.notification.findMany({ where: { userId, type: 'internship.mentoring' }, orderBy: { createdAt: 'asc' } })).map((n) => n.title);
+    expect(await titles(mine.user.id)).toEqual([
+      expect.stringMatching(/^New mentee/),
+      expect.stringMatching(/logged a week$/),
+      expect.stringMatching(/handed in: Project plan$/),
+      expect.stringMatching(/handed in: Project plan$/),
+    ]);
+    expect(await titles(studentUser)).toEqual([
+      'Demo Faculty is your faculty mentor',
+      'New milestone: Project plan',
+      'Milestone sent back: Project plan',
+      'Milestone accepted: Project plan',
+      'New evaluation from your faculty mentor',
+    ]);
+    expect(await titles(other.user.id)).toEqual([]);
+  });
+
+  it('assigns one mentor to many internships at once, and only within the college', async () => {
+    const w = await world();
+    const officer = await officerFor(w.college.id, w.tenant.id);
+    const mine = await facultyMentorFor(w.college.id, w.tenant.id);
+    const a = (await w.student('POST', '/internships/mine', proposal(new Date(Date.now() - 10 * DAY), new Date(Date.now() + 30 * DAY)))).body.internship;
+    const b = (await w.student('POST', '/internships/mine', proposal(new Date(Date.now() - 5 * DAY), new Date(Date.now() + 40 * DAY)))).body.internship;
+
+    const done = await officer('PUT', '/internships/college/faculty-mentor', { internshipIds: [a, b], userId: mine.user.id });
+    expect(done.body.changed).toBe(2);
+    expect((await mine.app('GET', '/internships/mentor')).body.internships).toHaveLength(2);
+    // Again with the same mentor: nobody is told twice.
+    await officer('PUT', '/internships/college/faculty-mentor', { internshipIds: [a, b], userId: mine.user.id });
+    expect(await db.notification.count({ where: { userId: mine.user.id, type: 'internship.mentoring' } })).toBe(2);
+
+    // Another college's internship in the list: nothing changes.
+    const elsewhere = await world();
+    const theirs = (await elsewhere.student('POST', '/internships/mine', proposal(new Date(Date.now() - 10 * DAY), new Date(Date.now() + 30 * DAY)))).body.internship;
+    expect((await officer('PUT', '/internships/college/faculty-mentor', { internshipIds: [a, theirs], userId: null })).status).toBe(404);
+    expect((await mine.app('GET', '/internships/mentor')).body.internships).toHaveLength(2);
+    // Clearing them.
+    await officer('PUT', '/internships/college/faculty-mentor', { internshipIds: [a, b], userId: null });
+    expect((await mine.app('GET', '/internships/mentor')).body.internships).toHaveLength(0);
+  });
+});
+
+describe('the live status', () => {
+  const base = { status: 'ONGOING' as const, startDate: new Date(Date.now() - 40 * DAY), endDate: new Date(Date.now() + 20 * DAY), required: 60 };
+  it('reads on track, behind, quiet and ended from the dates and logs', async () => {
+    const { healthOf } = await import('../src/modules/internships/mentoring.js');
+    const week = (daysAgo: number, hours: number) => ({ weekStart: weekStartOf(new Date(Date.now() - daysAgo * DAY)), hours });
+    expect(healthOf(base, [week(35, 10), week(28, 10), week(21, 10), week(7, 10)]).state).toBe('on_track');
+    expect(healthOf(base, [week(7, 5)]).state).toBe('behind');
+    expect(healthOf(base, [week(35, 40)]).state).toBe('quiet');
+    expect(healthOf({ ...base, endDate: new Date(Date.now() - DAY) }, []).state).toBe('ended');
+    expect(healthOf({ ...base, startDate: new Date(Date.now() + 3 * DAY) }, []).state).toBe('not_started');
+  });
+});

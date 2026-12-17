@@ -45,7 +45,7 @@ const LIMITS: Record<AssetKind, number> = {
   resume: 5 * 1024 * 1024,
 };
 
-interface Sniffed {
+export interface Sniffed {
   ext: string;
   mime: string;
 }
@@ -173,11 +173,26 @@ export async function saveTenantAsset(kind: AssetKind, buf: Buffer): Promise<str
 }
 
 /** The name is ours - random hex and an extension we chose, never theirs. */
-async function store(kind: AssetKind, type: Sniffed, buf: Buffer): Promise<string> {
+async function store(kind: AssetKind | 'work', type: Sniffed, buf: Buffer): Promise<string> {
   const name = `${kind}-${randomBytes(12).toString('hex')}.${type.ext}`;
   await mkdir(uploadDir(), { recursive: true });
   await writeFile(path.join(uploadDir(), name), buf, { flag: 'wx' });
   return `${ASSET_ROUTE}/${name}`;
+}
+
+/**
+ * Stores a file another module has already checked - today, a student's
+ * hand-in (companyApp/fileTypes.ts), which is the only caller of 'work'.
+ */
+export const storeFile = (kind: 'work', type: Sniffed, buf: Buffer) => store(kind, type, buf);
+
+/**
+ * A student's hand-in that is not a PDF, picture or video: a spreadsheet,
+ * document, deck or ZIP. Kept apart from isAssetRef so that a logo, a cover
+ * or a post can never point at one.
+ */
+export function isWorkFileRef(value: string): boolean {
+  return /^\/api\/files\/work-[a-f0-9]{24}\.(?:xlsx|csv|docx|pptx|zip)$/.test(value);
 }
 
 /**
@@ -188,7 +203,7 @@ async function store(kind: AssetKind, type: Sniffed, buf: Buffer): Promise<strin
  * named. A file already gone is not an error - the caller wanted it gone.
  */
 export async function removeAsset(url: string): Promise<void> {
-  if (!isAssetRef(url)) return;
+  if (!isAssetRef(url) && !isWorkFileRef(url)) return;
   const name = url.slice(`${ASSET_ROUTE}/`.length);
   await rm(path.join(uploadDir(), name), { force: true });
 }
@@ -211,6 +226,11 @@ const MIME: Record<string, string> = {
   gif: 'image/gif',
   svg: 'image/svg+xml',
   ico: 'image/x-icon',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  csv: 'text/csv; charset=utf-8',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  zip: 'application/zip',
 };
 
 /**
@@ -221,7 +241,8 @@ export const filesRouter = Router();
 
 filesRouter.get('/:name', (req, res, next) => {
   const name = req.params.name ?? '';
-  if (!isAssetRef(`${ASSET_ROUTE}/${name}`)) {
+  const work = isWorkFileRef(`${ASSET_ROUTE}/${name}`);
+  if (!isAssetRef(`${ASSET_ROUTE}/${name}`) && !work) {
     next(notFound());
     return;
   }
@@ -251,6 +272,15 @@ filesRouter.get('/:name', (req, res, next) => {
    * collecting applications wants to save it. `?download` is what the second
    * one asks with, so neither has to put up with the other's answer.
    */
+  // A spreadsheet, document, deck or ZIP is only ever saved, never opened in the
+  // tab - under the name the student gave it (?name=), cleaned, with our extension.
+  if (work) {
+    const asked = typeof req.query.name === 'string' ? req.query.name : '';
+    const base = asked.replace(/\.[a-z0-9]{1,5}$/i, '').replace(/[^\p{L}\p{N} ._()-]/gu, '').trim().slice(0, 100) || 'work';
+    const file = `${base}.${ext}`;
+    const ascii = file.replace(/[^ -~]/g, '_').replace(/"/g, '');
+    res.setHeader('Content-Disposition', `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(file)}`);
+  }
   if (ext === 'pdf') {
     const asFile = req.query.download !== undefined;
     res.setHeader('Content-Disposition', `${asFile ? 'attachment' : 'inline'}; filename="${name}"`);

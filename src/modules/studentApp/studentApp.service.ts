@@ -1,7 +1,11 @@
+import { readMedia } from '../companyApp/media.js';
+import { describeFileTypes, fileTypeOfUrl, readFileTypes } from '../companyApp/fileTypes.js';
 import { randomBytes } from 'node:crypto';
 import { CompanyStatus, Prisma, RunStatus, WorkSimulationStatus } from '@prisma/client';
 import { prisma } from '../../lib/prisma.js';
+import { membersWith, type Area } from '../company/memberAccess.js';
 import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js';
+import { keepTrace, readTrace } from '../analysis/trace.js';
 import {
   asShown,
   checkPageIds,
@@ -332,6 +336,7 @@ export async function simulationDetail(candidateId: string, slug: string) {
       ...CARD_SELECT,
       about: true,
       videoUrl: true,
+      media: true,
       company: {
         select: {
           id: true,
@@ -359,6 +364,8 @@ export async function simulationDetail(candidateId: string, slug: string) {
           steps: true,
           pages: true,
           handInKinds: true,
+          media: true,
+          fileTypes: true,
           minutes: true,
         },
       },
@@ -408,6 +415,7 @@ export async function simulationDetail(candidateId: string, slug: string) {
       headline: c.headline ?? null,
       about: row.about,
       videoUrl: row.videoUrl,
+      media: readMedia(row.media),
     },
     company: {
       name: c.name,
@@ -436,6 +444,8 @@ export async function simulationDetail(candidateId: string, slug: string) {
         steps: list(t.steps),
         pages: forStudent(pages),
         handInKinds: readHandInKinds(t.handInKinds),
+        media: readMedia(t.media),
+        fileTypes: readFileTypes(t.fileTypes),
         checks: markedChecks(
           pages,
           (run?.checks ?? []).filter((c) => c.taskId === t.id),
@@ -593,7 +603,14 @@ function markedChecks(
  * the next one, or one already handed in - can be answered, and not while
  * the work is with a reviewer.
  */
-export async function answerCheck(candidateId: string, slug: string, taskId: string, pageId: string, answers: Answers) {
+export async function answerCheck(
+  candidateId: string,
+  slug: string,
+  taskId: string,
+  pageId: string,
+  answers: Answers,
+  rawTrace?: unknown,
+) {
   const { row, run } = await runFor(candidateId, slug);
   const task = await prisma.workSimulationTask.findFirst({ where: { id: taskId, simulationId: row.id }, select: { pages: true } });
   if (!task) throw notFound('No such task.');
@@ -612,7 +629,7 @@ export async function answerCheck(candidateId: string, slug: string, taskId: str
   if (!complete(page, answers)) throw badRequest('Answer every question first.');
   const result = mark(page, answers);
   const tries = await prisma.workSimulationCheckAttempt.count({ where: { runId: run.id, taskId, pageId } });
-  await prisma.$transaction([
+  const [tried] = await prisma.$transaction([
     prisma.workSimulationCheckAttempt.create({
       data: { runId: run.id, taskId, pageId, number: tries + 1, answers, score: result.score, total: result.total },
     }),
@@ -623,6 +640,24 @@ export async function answerCheck(candidateId: string, slug: string, taskId: str
     }),
     prisma.workSimulationRun.update({ where: { id: run.id }, data: { lastActiveAt: new Date() } }),
   ]);
+  // What the screen noted, for the student's and their admins' analysis - never the company's.
+  await keepTrace({
+    kind: 'SIMULATION',
+    candidateId,
+    testId: `${taskId}:${pageId}`,
+    attemptId: tried.id,
+    trace: readTrace(rawTrace),
+    questions: page.questions.map((q) => ({
+      id: q.id,
+      section: page.title,
+      kind: q.kind === 'choice' ? (q.multiple ? 'many' : 'one') : q.kind,
+      answered: true,
+      right: result.questions[q.id]?.correct ?? null,
+      judge: q.kind === 'choice' && !q.multiple ? (x: number) => q.correct.length === 1 && q.correct[0] === x : undefined,
+    })),
+    score: result.score,
+    total: result.total,
+  });
   return simulationDetail(candidateId, slug);
 }
 
@@ -672,7 +707,7 @@ export async function sendCheck(candidateId: string, slug: string, taskId: strin
 async function runFor(candidateId: string, slug: string) {
   const row = await prisma.workSimulation.findFirst({
     where: openTo(candidateId, slug),
-    select: { id: true, tasks: { orderBy: { position: 'asc' }, select: { id: true, pages: true, handInKinds: true } } },
+    select: { id: true, tasks: { orderBy: { position: 'asc' }, select: { id: true, pages: true, handInKinds: true, fileTypes: true } } },
   });
   if (!row) throw notFound('That simulation is not open.');
   const run = await prisma.workSimulationRun.findUnique({
@@ -681,6 +716,14 @@ async function runFor(candidateId: string, slug: string) {
   });
   if (!run) throw badRequest('Start the simulation first.');
   return { row, run };
+}
+
+/** Which files a task in a started simulation takes, for checking an upload before it is kept. */
+export async function taskFileTypes(candidateId: string, slug: string, taskId: string) {
+  const { row } = await runFor(candidateId, slug);
+  const task = row.tasks.find((t) => t.id === taskId);
+  if (!task) throw notFound('No such task.');
+  return readFileTypes(task.fileTypes);
 }
 
 /**
@@ -716,6 +759,12 @@ export async function submitTask(
   const link = kinds.includes('link') ? input.link?.trim() || null : null;
   const fileUrl = kinds.includes('file') ? input.fileUrl?.trim() || null : null;
   const fileName = fileUrl ? input.fileName?.trim() || 'Your file' : null;
+  // The file must be one of the kinds this task takes - checked again here, not only at upload.
+  if (fileUrl) {
+    const types = readFileTypes(row.tasks.find((t) => t.id === taskId)!.fileTypes);
+    const type = fileTypeOfUrl(fileUrl);
+    if (!type || !types.includes(type)) throw badRequest(`This task takes ${describeFileTypes(types)}. Upload the file again.`);
+  }
   if (!answer && !link && !fileUrl) {
     const ways = { text: 'write your answer', link: 'add a link', file: 'upload a file' };
     throw badRequest(`To hand this in, ${kinds.map((k) => ways[k]).join(' or ')}.`);
@@ -772,12 +821,14 @@ async function studentName(candidateId: string) {
   return c?.user.fullName ?? 'A student';
 }
 
-/** A notification to everyone on a company's team. */
+/** A notification to the people on a company's team who deal with it. */
 async function notifyCompany(
   companyId: string,
   n: { type: string; title: string; body?: string; link: string; payload?: Prisma.InputJsonValue },
 ) {
-  const members = await prisma.companyMember.findMany({ where: { companyId }, select: { userId: true } });
+  // Only those who can open what it links to.
+  const area: Area = n.link.startsWith('/company/offers') ? 'offers' : n.link.startsWith('/company/interviews') ? 'interviews' : n.link.startsWith('/company/jobs') ? 'jobs' : 'work';
+  const members = (await membersWith(companyId, [area])).map((userId) => ({ userId }));
   if (!members.length) return;
   await prisma.notification.createMany({
     data: members.map((m) => ({
@@ -948,9 +999,12 @@ export async function dismiss(candidateId: string, kind: 'suggestion' | 'run', r
 /* -------------------------------------------------------------------------- */
 
 /** Simulations waiting for a reviewer, oldest first, with everything handed in. */
-export async function reviewQueue() {
+export const reviewQueue = () => reviewItems({ status: RunStatus.IN_REVIEW });
+
+/** Work as a reviewer reads it: every task, what was handed in, and how they explain it. */
+export async function reviewItems(where: Prisma.WorkSimulationRunWhereInput) {
   const runs = await prisma.workSimulationRun.findMany({
-    where: { status: RunStatus.IN_REVIEW },
+    where,
     orderBy: { submittedAt: 'asc' },
     select: {
       id: true,

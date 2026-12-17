@@ -2,6 +2,7 @@ import type { NextFunction, Request, Response } from 'express';
 import { prisma } from '../../lib/prisma.js';
 import { forbidden, unauthorized } from '../../lib/errors.js';
 import { isPermission, type Permission } from './permissions.js';
+import { permissionsFromAccess, readAccess } from '../company/memberAccess.js';
 
 /**
  * What the signed-in person may do, and the one way to ask.
@@ -64,6 +65,18 @@ export function readPermissions(
     : [];
 }
 
+/**
+ * A company membership's permissions. Access picked for the person on the Team
+ * page is the whole of what they may do; with none picked, the role decides.
+ */
+export function companyMemberPermissions(member: {
+  access: unknown;
+  role: { permissions: unknown; isActive: boolean } | null;
+}): Permission[] {
+  const access = readAccess(member.access);
+  return access ? permissionsFromAccess(access) : readPermissions(member.role);
+}
+
 async function loadGrant(req: Request): Promise<Grant | null> {
   if (req.grant !== undefined) return req.grant;
 
@@ -77,9 +90,15 @@ async function loadGrant(req: Request): Promise<Grant | null> {
 
   const [campus, company, admin] = await Promise.all([
     prisma.campusMember.findUnique({ where: { userId }, select }),
-    prisma.companyMember.findUnique({ where: { userId }, select }),
+    prisma.companyMember.findUnique({ where: { userId }, select: { ...select, access: true } }),
     prisma.adminMember.findUnique({ where: { userId }, select }),
   ]);
+
+  // Somebody whose access was picked for them holds that, whatever their role says.
+  if (company && !admin && !campus && readAccess(company.access)) {
+    req.grant = { roleId: company.role.id, roleName: company.role.name, permissions: companyMemberPermissions(company) };
+    return req.grant;
+  }
 
   const role = (admin ?? campus ?? company)?.role ?? null;
 

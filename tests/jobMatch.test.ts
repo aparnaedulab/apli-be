@@ -369,3 +369,17 @@ describe('the resume an application carries', () => {
     expect(res.status).toBe(404);
   });
 });
+
+describe('opening a job', () => {
+  it('is counted for the company, once however often they come back, and only if they may see it', async () => {
+    const { call, driveId, candidateId } = await studentWith([]);
+    const job = await roleAsking(driveId, 'Analyst', []);
+    expect((await call(`/candidate/jobs/${job.id}`)).status).toBe(200);
+    expect((await call(`/candidate/jobs/${job.id}`)).status).toBe(200);
+    expect(await db.jobOpen.findMany({ select: { jobId: true, candidateId: true } })).toEqual([{ jobId: job.id, candidateId }]);
+
+    const stranger = await studentWith([]);
+    expect((await stranger.call(`/candidate/jobs/${job.id}`)).status).toBe(404);
+    expect(await db.jobOpen.count()).toBe(1);
+  });
+});

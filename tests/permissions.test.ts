@@ -58,6 +58,8 @@ const ROUTERS: Record<string, () => Promise<Record<string, unknown>>> = {
   referenceRouter: () => import('../src/modules/admin/reference.routes.js'),
   skillsRouter: () => import('../src/modules/admin/skills.routes.js'),
   companiesRouter: () => import('../src/modules/admin/companies.routes.js'),
+  emailRouter: () => import('../src/modules/admin/email.routes.js'),
+  signupReviewRouter: () => import('../src/modules/company/signupReview.routes.js'),
   adminRouter: () => import('../src/modules/admin/admin.routes.js'),
   campusRouter: () => import('../src/modules/campus/campus.routes.js'),
   placementsRouter: () => import('../src/modules/campus/placements.routes.js'),
@@ -81,6 +83,11 @@ const ROUTERS: Record<string, () => Promise<Record<string, unknown>>> = {
   studentJobsRouter: () => import('../src/modules/candidates/studentJobs.routes.js'),
   notificationRouter: () => import('../src/modules/notifications/notification.routes.js'),
   authRouter: () => import('../src/modules/auth/auth.routes.js'),
+  // One module, two libraries: the platform's tests and a college's own.
+  platformBaselineRouter: () => import('../src/modules/baseline/baseline.routes.js'),
+  institutionMockRouter: () => import('../src/modules/baseline/baseline.routes.js'),
+  platformLearnRouter: () => import('../src/modules/learn/learn.routes.js'),
+  institutionLearnRouter: () => import('../src/modules/learn/learn.routes.js'),
 };
 
 async function routerNamed(name: string): Promise<Router> {
@@ -104,6 +111,90 @@ function between(source: string, from: string, to: string): string {
 }
 
 const EXPECTED: Record<string, Record<string, Permission | 'open'>> = {
+  'platformBaselineRouter': {
+    // Who writes for the library: making a login is the super admin's.
+    'GET /authors': 'account:suspend',
+    'POST /authors': 'account:suspend',
+    'DELETE /authors/invites/:inviteId': 'account:suspend',
+    'PATCH /authors/:userId': 'account:suspend',
+    'GET /': 'mocktest:write',
+    'GET /options': 'mocktest:write',
+    'POST /': 'mocktest:write',
+    'GET /:id/report': 'mocktest:write',
+    'GET /:id': 'mocktest:write',
+    'PUT /:id': 'mocktest:write',
+    'DELETE /:id': 'mocktest:write',
+    'POST /:id/submit': 'mocktest:write',
+    'POST /:id/withdraw': 'mocktest:write',
+    // Putting a test in front of students is its own decision.
+    'POST /:id/activate': 'mocktest:publish',
+    'POST /:id/deactivate': 'mocktest:publish',
+    'POST /:id/questions': 'mocktest:write',
+    'POST /:id/questions/from-bank': 'mocktest:write',
+    'PUT /:id/questions/:questionId': 'mocktest:write',
+    'DELETE /:id/questions/:questionId': 'mocktest:write',
+  },
+
+  // Courses: the same people as mock tests, the same split.
+  'platformLearnRouter': {
+    'GET /': 'mocktest:write',
+    'GET /options': 'mocktest:write',
+    'POST /': 'mocktest:write',
+    'GET /:id': 'mocktest:write',
+    'PUT /:id': 'mocktest:write',
+    'DELETE /:id': 'mocktest:write',
+    'POST /:id/submit': 'mocktest:write',
+    'POST /:id/withdraw': 'mocktest:write',
+    'POST /:id/activate': 'mocktest:publish',
+    'POST /:id/deactivate': 'mocktest:publish',
+    'POST /:id/lessons': 'mocktest:write',
+    'PUT /:id/lessons/:lessonId': 'mocktest:write',
+    'POST /:id/lessons/:lessonId/move': 'mocktest:write',
+    'DELETE /:id/lessons/:lessonId': 'mocktest:write',
+    'POST /:id/lessons/:lessonId/questions': 'mocktest:write',
+    'PUT /:id/lessons/:lessonId/questions/:questionId': 'mocktest:write',
+    'DELETE /:id/lessons/:lessonId/questions/:questionId': 'mocktest:write',
+  },
+
+  'institutionLearnRouter': {
+    'GET /': 'mocktest:write',
+    'GET /options': 'mocktest:write',
+    'POST /': 'mocktest:write',
+    'GET /:id': 'mocktest:write',
+    'PUT /:id': 'mocktest:write',
+    'DELETE /:id': 'mocktest:write',
+    'POST /:id/submit': 'mocktest:write',
+    'POST /:id/withdraw': 'mocktest:write',
+    'POST /:id/activate': 'mocktest:publish',
+    'POST /:id/deactivate': 'mocktest:publish',
+    'POST /:id/lessons': 'mocktest:write',
+    'PUT /:id/lessons/:lessonId': 'mocktest:write',
+    'POST /:id/lessons/:lessonId/move': 'mocktest:write',
+    'DELETE /:id/lessons/:lessonId': 'mocktest:write',
+    'POST /:id/lessons/:lessonId/questions': 'mocktest:write',
+    'PUT /:id/lessons/:lessonId/questions/:questionId': 'mocktest:write',
+    'DELETE /:id/lessons/:lessonId/questions/:questionId': 'mocktest:write',
+  },
+
+  'institutionMockRouter': {
+    'GET /': 'mocktest:write',
+    'GET /options': 'mocktest:write',
+    'POST /': 'mocktest:write',
+    'GET /:id/report': 'mocktest:write',
+    'GET /:id': 'mocktest:write',
+    'PUT /:id': 'mocktest:write',
+    'DELETE /:id': 'mocktest:write',
+    'POST /:id/submit': 'mocktest:write',
+    'POST /:id/withdraw': 'mocktest:write',
+    // Putting a test in front of students is its own decision.
+    'POST /:id/activate': 'mocktest:publish',
+    'POST /:id/deactivate': 'mocktest:publish',
+    'POST /:id/questions': 'mocktest:write',
+    'POST /:id/questions/from-bank': 'mocktest:write',
+    'PUT /:id/questions/:questionId': 'mocktest:write',
+    'DELETE /:id/questions/:questionId': 'mocktest:write',
+  },
+
   'collegesRouter': {
     'GET /': 'college:read',
     'POST /': 'college:write',
@@ -122,6 +213,17 @@ const EXPECTED: Record<string, Record<string, Permission | 'open'>> = {
     'POST /:id/batches/:batchId/students': 'student:write',
   },
 
+  'signupReviewRouter': {
+    'GET /': 'company:profile',
+    'PUT /': 'company:profile',
+  },
+
+  'emailRouter': {
+    'GET /events': 'settings:write',
+    'PUT /events': 'settings:write',
+    'DELETE /events': 'settings:write',
+  },
+
   'companiesRouter': {
     'GET /': 'company:read',
     'POST /': 'company:write',
@@ -129,11 +231,16 @@ const EXPECTED: Record<string, Record<string, Permission | 'open'>> = {
     'PATCH /:id': 'company:write',
     // Putting a recruiter in front of students is its own decision.
     'POST /:id/decision': 'company:verify',
+    'POST /:id/registration-change': 'company:verify',
+    'GET /registration-rules': 'company:read',
+    'PUT /registration-rules': 'settings:write',
+    'DELETE /registration-rules': 'settings:write',
     'POST /:id/invites': 'login:manage',
     'DELETE /:id/invites/:inviteId': 'login:manage',
   },
 
   'adminRouter': {
+    'GET /dashboard': 'report:read',
     'GET /batches/:id': 'batch:read',
     'POST /batches/:id/students': 'student:write',
     'GET /batches/:id/students/template': 'student:write',
@@ -232,12 +339,15 @@ const EXPECTED: Record<string, Record<string, Permission | 'open'>> = {
     'GET /:id/targets': 'job:read',
     // How many students the role as written would reach.
     'GET /:id/reach': 'job:read',
+    'GET /:id/pulse': 'job:read',
     'PUT /:id/targets': 'posting:target',
     // Naming who runs the hire; it grants nobody any new access.
     'PUT /:id/team': 'job:write',
     // The moment students can see it, and the moment they cannot any more.
     'POST /:id/publish': 'job:publish',
     'POST /:id/close': 'job:publish',
+    'PUT /:id/deadline': 'job:publish',
+    'POST /:id/copy': 'job:write',
     // The recruiter's statement that nothing is charged; required to publish.
     'POST /:id/declare-no-fee': 'job:write',
     'DELETE /:id': 'job:write',
@@ -262,6 +372,8 @@ const EXPECTED: Record<string, Record<string, Permission | 'open'>> = {
     'GET /overview': 'open',
     'PATCH /profile': 'company:profile',
     'POST /uploads/:kind': 'company:profile',
+    'POST /registration-change': 'company:profile',
+    'DELETE /registration-change': 'company:profile',
     // Only lists colleagues; the acts on them are guarded.
     'GET /team': 'open',
     'POST /team/invites': 'team:manage',
@@ -409,6 +521,24 @@ describe('endpoints that do more than their name says', () => {
     expect(source).toContain("!mine && !(await hasPermission(req, 'feed:moderate'))");
   });
 
+  it('needs grievance:handle for the college and university grievance desks', async () => {
+    const source = await readSource('grievances/grievance.routes.ts');
+    // On each desk's router, so no route added later can forget it.
+    expect(source).toContain("college.use(requireRole('CAMPUS'), requireModule(MODULE), can('grievance:handle'));");
+    expect(source).toContain("university.use(requireRole('ADMIN'), requireModule(MODULE), can('grievance:handle'));");
+  });
+
+  it('needs internship:mentor for every faculty-mentor route, and keeps the mentor to their own mentees', async () => {
+    const source = await readSource('internships/internship.routes.ts');
+
+    // On the router itself, so no route added to it later can forget it.
+    expect(source).toContain("mentor.use(requireRole('CAMPUS'), requireModule('compliance.internships'), can('internship:mentor'));");
+    expect(source).toContain("internshipRouter.use('/mentor', mentor);");
+    // Every mentor query is narrowed to the internships assigned to the asker.
+    const routes = source.slice(source.indexOf('const mentor = Router();'));
+    expect(routes).not.toContain('requireCollegeId(req), req.params.id!)');
+  });
+
   it('needs the university gate to re-role a university account', async () => {
     const source = await readSource('roles/access.routes.ts');
     const patch = source.slice(source.indexOf("'/:scope/:membershipId',"));
@@ -443,7 +573,7 @@ describe('the routes a student reaches', () => {
 });
 
 /** Capabilities a handler checks for itself. Each one is proved above. */
-const CHECKED_IN_HANDLER = ['offer:make', 'feed:moderate'];
+const CHECKED_IN_HANDLER = ['offer:make', 'feed:moderate', 'internship:mentor', 'grievance:handle'];
 
 describe('the permissions the endpoints actually ask for', () => {
   it('all exist in the catalogue', () => {

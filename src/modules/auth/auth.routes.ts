@@ -12,6 +12,8 @@ import { joinBatchByCode, previewJoinCode } from '../campus/campus.service.js';
 import { prisma } from '../../lib/prisma.js';
 import { companyRegistrationSchema } from '../company/company.schemas.js';
 import { registerCompany } from '../company/registration.service.js';
+import { getRules, publicRules } from '../company/registrationRules.js';
+import { companySignedUp } from '../mail/emailEvents.js';
 
 /**
  * Tighter than the global API limit. Login is the one endpoint where an
@@ -225,6 +227,8 @@ const registerLimiter = rateLimit({
 
 const registerSchema = z.object({
   company: companyRegistrationSchema,
+  /** Answers to questions the super admin added to the form, by key. */
+  answers: z.record(z.union([z.string().max(5000), z.number(), z.boolean(), z.null()])).optional(),
   contact: z.object({
     fullName: z.string().trim().min(2, 'Enter your full name.').max(120),
     email: z.string().trim().toLowerCase().email('Enter a valid work email address.'),
@@ -249,8 +253,9 @@ authRouter.get(
       select: { id: true, name: true },
     });
     // Size bands are an enum in the schema; their wording is presentation and
-    // lives on the client, so it cannot drift between two forms.
-    res.json({ industries });
+    // lives on the client, so it cannot drift between two forms. The
+    // registration rules say which numbers each kind of business is asked for.
+    res.json({ industries, registration: publicRules(await getRules()) });
   }),
 );
 
@@ -265,6 +270,17 @@ authRouter.post(
   asyncHandler(async (req, res) => {
     const body = registerSchema.parse(req.body);
     const { company } = await registerCompany(body);
+
+    // Email event: the company and the super admins hear about it, as set
+    // under Admin -> Email. Not awaited - the sign-up never waits on mail.
+    void companySignedUp({
+      companyId: company.id,
+      companyName: company.name,
+      personName: body.contact.fullName,
+      personEmail: body.contact.email.trim().toLowerCase(),
+      city: company.city,
+      businessTypeName: (await getRules()).businessTypes.find((t) => t.key === company.businessType)?.name ?? null,
+    }).catch((err) => console.error('[email-event] company.signup', err));
 
     // Deliberately not signed in. The company is PENDING until operations has
     // checked it is real, and there is nothing for a recruiter to do until

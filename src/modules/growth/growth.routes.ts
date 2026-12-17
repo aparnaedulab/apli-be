@@ -6,7 +6,7 @@ import { badRequest, notFound } from '../../lib/errors.js';
 import { asyncHandler } from '../../middleware/errorHandler.js';
 import { requireCandidateId, requireRole } from '../../middleware/auth.js';
 import { requireModule } from '../tenants/tenant.context.js';
-import { claudeReviewer, feedbackFor } from '../mockInterview/ai.js';
+import { aiReviewer, feedbackFor } from '../mockInterview/ai.js';
 import type { Feedback } from '../mockInterview/feedback.js';
 import {
   discussionTurns,
@@ -25,9 +25,9 @@ import {
 import { scenarioById, SCENARIOS, type EmailFeedback } from './email.js';
 import {
   aiEnabled,
-  claudeEmailPolisher,
-  claudeGdReviewer,
-  claudeTurnWriter,
+  aiEmailPolisher,
+  aiGdReviewer,
+  aiTurnWriter,
   emailFeedbackFor,
   gdFeedbackFor,
   personaTurn,
@@ -93,7 +93,7 @@ function gdView(s: GdRow) {
  */
 async function addPersonaTurns(sessionId: string, topic: GdTopic, transcript: Turn[], count: number): Promise<Turn[]> {
   const out = [...transcript];
-  const writer = aiEnabled() ? claudeTurnWriter : null;
+  const writer = aiEnabled() ? aiTurnWriter : null;
   for (let i = 0; i < count; i++) {
     if (summaryInvited(out)) break;
     if (discussionTurns(out).length >= TURNS_BEFORE_SUMMARY) {
@@ -217,7 +217,7 @@ growthRouter.post(
     const { summary } = finishSchema.parse(req.body ?? {});
     const transcript = [...transcriptOf(s)];
     if (summary && summary.length >= 2) transcript.push({ speaker: 'you', text: summary, at: now(), kind: 'summary' });
-    const feedback = await gdFeedbackFor(topicOf(s), transcript, aiEnabled() ? claudeGdReviewer : null);
+    const feedback = await gdFeedbackFor(topicOf(s), transcript, aiEnabled() ? aiGdReviewer : null);
     const saved = await prisma.gdSession.update({
       where: { id: s.id },
       data: { transcript: json(transcript), feedback: json(feedback), endedAt: new Date() },
@@ -368,7 +368,7 @@ growthRouter.post(
     const b = spokenSchema.parse(req.body);
     const feedback = await feedbackFor(
       { question: speakingQuestion(b.prompt), answer: b.response, durationSec: b.durationSec ?? null, mode: b.mode },
-      aiEnabled() ? claudeReviewer : null,
+      aiEnabled() ? aiReviewer : null,
     );
     const row = await prisma.softSkillAttempt.create({
       data: { candidateId, kind: 'SPEAKING', prompt: b.prompt, response: b.response, feedback: json(feedback) },
@@ -390,7 +390,7 @@ growthRouter.post(
     const b = spokenSchema.parse(req.body);
     const base = await feedbackFor(
       { question: pitchQuestion(b.prompt), answer: b.response, durationSec: b.durationSec ?? null, mode: b.mode },
-      aiEnabled() ? claudeReviewer : null,
+      aiEnabled() ? aiReviewer : null,
     );
     const structure = pitchStructure(b.response);
     const feedback: PitchFeedback = { ...base, structure, seconds: b.mode === 'voice' ? (b.durationSec ?? null) : null };
@@ -415,7 +415,7 @@ growthRouter.post(
     const b = emailSchema.parse(req.body);
     const scenario = scenarioById(b.scenarioId);
     if (!scenario) throw badRequest('Choose a situation from the list.');
-    const feedback: EmailFeedback = await emailFeedbackFor(scenario, b.subject, b.body, aiEnabled() ? claudeEmailPolisher : null);
+    const feedback: EmailFeedback = await emailFeedbackFor(scenario, b.subject, b.body, aiEnabled() ? aiEmailPolisher : null);
     const row = await prisma.softSkillAttempt.create({
       data: {
         candidateId,

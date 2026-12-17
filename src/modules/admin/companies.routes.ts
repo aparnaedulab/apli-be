@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { CompanyStatus, InviteKind, RoleScope } from '@prisma/client';
+import { CompanyStatus, InviteKind, Prisma, RoleScope } from '@prisma/client';
 import { usableRole } from '../roles/usableRole.js';
 import { prisma } from '../../lib/prisma.js';
 import { conflict, notFound } from '../../lib/errors.js';
@@ -15,6 +15,12 @@ import {
 } from '../company/company.schemas.js';
 import { canPublish } from '../company/verification.js';
 import { can } from '../roles/can.js';
+import { decideChange } from '../company/registrationChange.js';
+import { identityChecks } from '../company/identity.js';
+import { answerList } from '../company/signupForm.js';
+import { NEXT, withEntry, readLog } from '../company/reviewLog.js';
+import { companyDecided, type DecisionStatus } from '../mail/emailEvents.js';
+import { DEFAULT_RULES, ID_FORMATS, ID_FIELDS, getRules, resetRules, saveRules, effectiveFields } from '../company/registrationRules.js';
 
 export const companiesRouter = Router();
 
@@ -72,6 +78,12 @@ function decisionNotice(
         title: `${name} has been suspended`,
         body: reason?.trim() || 'Published roles are hidden and no new ones can be posted.',
       };
+    case CompanyStatus.ON_HOLD:
+      return {
+        type: 'company.on_hold',
+        title: `${name} is on hold`,
+        body: reason?.trim() || 'Apli.ai needs something from you before it can verify your company.',
+      };
     case CompanyStatus.PENDING:
       return {
         type: 'company.pending',
@@ -98,6 +110,43 @@ async function notifyAll(
 }
 
 /**
+ * GET /api/admin/companies/registration-rules
+ *
+ * Which numbers each kind of business gives at sign-up and which checks run.
+ * Declared before /:id so the path is not read as a company id.
+ */
+companiesRouter.get(
+  '/registration-rules',
+  can('company:read'),
+  asyncHandler(async (_req, res) => {
+    res.json({
+      rules: await getRules(),
+      defaults: DEFAULT_RULES,
+      // What the code checks for each number, so the screen can say it.
+      formats: Object.fromEntries(ID_FIELDS.map((f) => [f, { shape: ID_FORMATS[f].shape, hasPattern: Boolean(ID_FORMATS[f].pattern) }])),
+    });
+  }),
+);
+
+/** PUT /api/admin/companies/registration-rules - the super admin changes them. */
+companiesRouter.put(
+  '/registration-rules',
+  can('settings:write'),
+  asyncHandler(async (req, res) => {
+    res.json({ rules: await saveRules(req.body, req.session.userId!) });
+  }),
+);
+
+/** DELETE /api/admin/companies/registration-rules - back to the recommended rules. */
+companiesRouter.delete(
+  '/registration-rules',
+  can('settings:write'),
+  asyncHandler(async (_req, res) => {
+    res.json({ rules: await resetRules() });
+  }),
+);
+
+/**
  * GET /api/admin/companies?status=PENDING
  *
  * The queue and the directory are the same list read two ways, so a company
@@ -110,9 +159,12 @@ companiesRouter.get(
   asyncHandler(async (req, res) => {
     const status = z.nativeEnum(CompanyStatus).optional().parse(req.query.status || undefined);
 
-    const [companies, counts] = await Promise.all([
+    // A verified company asking to change what was verified is waiting on a
+    // person just as much as a new sign-up, so it sits in the same queue.
+    const asking = { registrationChange: { not: Prisma.DbNull } };
+    const [companies, counts, changes] = await Promise.all([
       prisma.company.findMany({
-        where: status ? { status } : {},
+        where: status === CompanyStatus.PENDING ? { OR: [{ status }, asking] } : status ? { status } : {},
         orderBy: [{ appliedAt: 'desc' }, { createdAt: 'desc' }],
         include: {
           _count: { select: { members: true, workSimulations: true } },
@@ -120,6 +172,7 @@ companiesRouter.get(
         },
       }),
       prisma.company.groupBy({ by: ['status'], _count: true }),
+      prisma.company.count({ where: { ...asking, status: { not: CompanyStatus.PENDING } } }),
     ]);
 
     res.json({
@@ -131,6 +184,11 @@ companiesRouter.get(
         isVerified: canPublish(c.status),
         industry: c.industry?.name ?? null,
         city: c.city,
+        // A company asking to change what was verified waits on a person too.
+        changeRequested: Boolean(c.registrationChange),
+        // Sent back after being on hold: the reviewer reads what changed first.
+        resent: readLog(c.reviewLog).at(-1)?.kind === 'resubmitted',
+        lastMessage: c.rejectionReason,
         appliedAt: c.appliedAt,
         createdAt: c.createdAt,
         memberCount: c._count.members,
@@ -138,6 +196,8 @@ companiesRouter.get(
       })),
       // Drives the tab badges. Absent statuses read as zero.
       counts: Object.fromEntries(counts.map((c) => [c.status, c._count])),
+      // Verified (or other) companies asking to change their registration details.
+      changes,
     });
   }),
 );
@@ -202,9 +262,48 @@ companiesRouter.get(
     });
 
     if (!company) throw notFound('No such company.');
+
+    // Another company holding the same number is the clearest sign of a
+    // copy; say which, so the reviewer can compare the two.
+    const rules = await getRules();
+    const type = rules.businessTypes.find((t) => t.key === company.businessType) ?? null;
+    const ids = Object.fromEntries(ID_FIELDS.map((f) => [f, company[f]])) as Record<(typeof ID_FIELDS)[number], string | null>;
+    const duplicates: { field: (typeof ID_FIELDS)[number] | 'pan-in-gstin'; name: string }[] = [];
+    for (const f of ID_FIELDS) {
+      if (!ids[f]) continue;
+      const same = await prisma.company.findMany({ where: { [f]: ids[f], id: { not: company.id } }, select: { name: true } });
+      duplicates.push(...same.map((c) => ({ field: f, name: c.name })));
+    }
+    const pan = ids.gstin?.slice(2, 12);
+    if (pan) {
+      const same = await prisma.company.findMany({
+        where: { gstin: { contains: pan, not: ids.gstin! }, id: { not: company.id } },
+        select: { name: true, gstin: true },
+      });
+      duplicates.push(...same.filter((c) => c.gstin?.slice(2, 12) === pan).map((c) => ({ field: 'pan-in-gstin' as const, name: c.name })));
+    }
+    const owner = company.members.find((m) => m.role.key === 'company.owner') ?? company.members[0];
+    const checks = identityChecks({
+      website: company.website,
+      businessType: company.businessType,
+      businessTypeName: type?.name ?? null,
+      ids,
+      required: type ? ID_FIELDS.filter((f) => effectiveFields(rules, type.fields)[f] === 'required') : [],
+      foundedYear: company.foundedYear,
+      ownerEmail: owner?.user.email ?? null,
+      duplicates,
+    });
+
     res.json({
       company: {
         ...company,
+        checks,
+        businessTypeName: type?.name ?? null,
+        // Answers to questions the super admin added to the sign-up form.
+        answers: answerList(rules.form, company.signupAnswers),
+        // Every decision and resubmission, oldest first, and what may come next.
+        reviewLog: readLog(company.reviewLog),
+        nextStatuses: NEXT[company.status],
         // Flattened: the role is a row now, and a screen only needs its name
         // (to show) and its key (to find the owner).
         members: company.members.map(({ role, ...m }) => ({ ...m, roleName: role.name, roleKey: role.key })),
@@ -260,11 +359,12 @@ companiesRouter.patch(
 const decisionSchema = z
   .object({
     status: z.nativeEnum(CompanyStatus),
-    reason: z.string().trim().max(1000).optional().or(z.literal('')),
+    /** The message the company is sent with this decision. */
+    reason: z.string().trim().max(2000).optional().or(z.literal('')),
   })
-  .refine((d) => d.status !== CompanyStatus.REJECTED || Boolean(d.reason?.trim()), {
+  .refine((d) => !(d.status === CompanyStatus.REJECTED || d.status === CompanyStatus.ON_HOLD) || Boolean(d.reason?.trim()), {
     path: ['reason'],
-    message: 'Say why. The company is shown this.',
+    message: 'Write a message. The company is sent it, so say what they need to do or why.',
   });
 
 companiesRouter.post(
@@ -272,12 +372,22 @@ companiesRouter.post(
   can('company:verify'),
   asyncHandler(async (req, res) => {
     const { status, reason } = decisionSchema.parse(req.body);
+    const message = reason?.trim() || null;
 
-    const company = await prisma.company.findUnique({ where: { id: req.params.id } });
+    const company = await prisma.company.findUnique({
+      where: { id: req.params.id },
+      select: { id: true, name: true, status: true, reviewLog: true },
+    });
     if (!company) throw notFound('No such company.');
     if (company.status === status) {
-      throw conflict(`That company is already ${status.toLowerCase()}.`);
+      throw conflict(`That company is already ${status.toLowerCase().replace('_', ' ')}.`);
     }
+    if (!NEXT[company.status].includes(status)) {
+      throw conflict(`A company that is ${company.status.toLowerCase().replace('_', ' ')} cannot be moved to ${status.toLowerCase().replace('_', ' ')}.`);
+    }
+    if (status === CompanyStatus.PENDING) throw conflict('Put the company on hold instead, with a message.');
+
+    const reviewer = await prisma.user.findUnique({ where: { id: req.session.userId! }, select: { fullName: true } });
 
     const updated = await prisma.company.update({
       where: { id: company.id },
@@ -285,24 +395,55 @@ companiesRouter.post(
         status,
         reviewedAt: new Date(),
         reviewedById: req.session.userId!,
-        // A reason belongs to the rejection that carried it. Verifying a
-        // company later must not leave the old refusal on its record.
-        rejectionReason: status === CompanyStatus.REJECTED ? reason!.trim() : null,
+        // The message that goes with the company's current status: why it was
+        // rejected, suspended or held. Verifying clears it, so an old refusal
+        // never sits on a verified record.
+        rejectionReason: status === CompanyStatus.VERIFIED ? null : message,
+        reviewLog: withEntry(company.reviewLog, {
+          kind: 'decision',
+          byName: reviewer?.fullName ?? 'Apli.ai',
+          status,
+          message,
+        }),
       },
       select: COMPANY_PUBLIC_SELECT,
     });
 
     // Everyone at the company hears about it, not just whoever signed up.
     const members = await prisma.companyMember.findMany({
-      where: { companyId: company.id },
-      select: { userId: true },
+      where: { companyId: company.id, user: { isActive: true } },
+      select: { userId: true, user: { select: { email: true } } },
     });
     await notifyAll(
       members.map((m) => m.userId),
-      decisionNotice(company.name, status, reason),
+      decisionNotice(company.name, status, message ?? undefined),
     );
+    // And by email, as set under Admin -> Email. Not awaited.
+    void companyDecided({
+      companyId: company.id,
+      companyName: company.name,
+      status: status as DecisionStatus,
+      reinstated: status === CompanyStatus.VERIFIED && company.status === CompanyStatus.SUSPENDED,
+      message,
+      to: members.map((m) => m.user.email),
+    }).catch((err) => console.error('[email-event] company.decision', err));
 
     res.json({ company: updated });
+  }),
+);
+
+/**
+ * POST /api/admin/companies/:id/registration-change { approve, note? }
+ *
+ * The company asked to change what was verified; the team accepts it (the new
+ * details replace the old) or declines it with a reason.
+ */
+companiesRouter.post(
+  '/:id/registration-change',
+  can('company:verify'),
+  asyncHandler(async (req, res) => {
+    const { approve, note } = z.object({ approve: z.boolean(), note: z.string().trim().max(1000).optional() }).parse(req.body);
+    res.json(await decideChange(req.params.id!, approve, note));
   }),
 );
 

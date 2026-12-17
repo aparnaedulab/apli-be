@@ -1,9 +1,10 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { ApplicationStatus, InternshipStatus, PlacementType, type Internship } from '@prisma/client';
+import { ApplicationStatus, InternshipStatus, PlacementType, type Internship, type Prisma } from '@prisma/client';
 import { prisma } from '../../lib/prisma.js';
 import { badRequest, conflict, notFound } from '../../lib/errors.js';
 import { env } from '../../config/env.js';
 import { sendMail, type MailResult } from '../../lib/mailer.js';
+import { MENTORING_INCLUDE, presentMentoring, tellMentorOfLog } from './mentoring.js';
 
 /**
  * NEP internships: the student proposes, the college approves and sets the
@@ -98,10 +99,20 @@ const RUNNING: InternshipStatus[] = [InternshipStatus.APPROVED, InternshipStatus
 
 const LOG_ORDER = { orderBy: { weekStart: 'asc' as const } };
 
-export function present(i: Internship & { logs: { hours: number; weekStart: Date; summary: string; reviewedAt: Date | null; reviewerNote: string | null; id: string }[] }) {
+/** Everything a view of one internship needs: its weeks, and the faculty mentor's side. */
+const VIEW_INCLUDE = { logs: LOG_ORDER, ...MENTORING_INCLUDE } as const;
+
+type Viewed = Internship &
+  Parameters<typeof presentMentoring>[0] & {
+    logs: { hours: number; weekStart: Date; summary: string; reviewedAt: Date | null; reviewerNote: string | null; id: string; daysPresent: number | null }[];
+  };
+
+export function present(i: Viewed) {
   const hoursLogged = i.logs.reduce((n, l) => n + l.hours, 0);
   const now = Date.now();
+  const required = requiredHours(i);
   return {
+    ...presentMentoring(i, i.logs, required),
     id: i.id,
     organisation: i.organisation,
     role: i.role,
@@ -113,7 +124,7 @@ export function present(i: Internship & { logs: { hours: number; weekStart: Date
     hoursPerWeek: i.hoursPerWeek,
     credits: i.credits === null ? null : Number(i.credits),
     suggestedCredits: suggestCredits(i.hoursPerWeek, i.startDate, i.endDate),
-    requiredHours: requiredHours(i),
+    requiredHours: required,
     hoursLogged,
     status: i.status,
     decisionNote: i.decisionNote,
@@ -134,6 +145,7 @@ export function present(i: Internship & { logs: { hours: number; weekStart: Date
       summary: l.summary,
       reviewedAt: l.reviewedAt,
       reviewerNote: l.reviewerNote,
+      daysPresent: l.daysPresent,
     })),
     createdAt: i.createdAt,
   };
@@ -158,7 +170,7 @@ export async function listMine(candidateId: string) {
   const rows = await prisma.internship.findMany({
     where: { candidateId },
     orderBy: { startDate: 'desc' },
-    include: { logs: LOG_ORDER },
+    include: VIEW_INCLUDE,
   });
   return rows.map(present);
 }
@@ -230,6 +242,8 @@ export interface LogInput {
   weekOf: Date;
   hours: number;
   summary: string;
+  /** Days worked that week, 0-7: attendance. Optional, since older logs have none. */
+  daysPresent?: number;
 }
 
 /**
@@ -259,16 +273,18 @@ export async function addLog(candidateId: string, id: string, input: LogInput) {
   });
   if (clash) throw conflict('You have already logged that week. Edit it instead.', { logId: clash.id });
 
-  return prisma.$transaction(async (tx) => {
-    const log = await tx.internshipLog.create({
-      data: { internshipId: id, weekStart, hours: input.hours, summary: input.summary },
+  const log = await prisma.$transaction(async (tx) => {
+    const made = await tx.internshipLog.create({
+      data: { internshipId: id, weekStart, hours: input.hours, summary: input.summary, daysPresent: input.daysPresent ?? null },
     });
     // The first week logged is when an approved internship is plainly under way.
     if (i.status === InternshipStatus.APPROVED) {
       await tx.internship.update({ where: { id }, data: { status: InternshipStatus.ONGOING } });
     }
-    return log;
+    return made;
   });
+  await tellMentorOfLog(id, weekStart);
+  return log;
 }
 
 /** A week can be corrected until the college has read it. */
@@ -277,7 +293,7 @@ export async function editLog(candidateId: string, id: string, logId: string, in
   const log = await prisma.internshipLog.findFirst({ where: { id: logId, internshipId: id } });
   if (!log) throw notFound('That week is not on this internship.');
   if (log.reviewedAt) throw conflict('Your college has already reviewed this week, so it can no longer change.');
-  return prisma.internshipLog.update({ where: { id: logId }, data: { hours: input.hours, summary: input.summary } });
+  return prisma.internshipLog.update({ where: { id: logId }, data: { hours: input.hours, summary: input.summary, daysPresent: input.daysPresent ?? log.daysPresent } });
 }
 
 /**
@@ -367,11 +383,11 @@ export function queueOf(i: Pick<Internship, 'status' | 'endDate'>, now = Date.no
   return i.endDate.getTime() < now ? 'to_evaluate' : 'ongoing';
 }
 
-export async function ownCollegeInternship(collegeId: string, id: string) {
+export async function ownCollegeInternship(collegeId: string, id: string, extra: Prisma.InternshipWhereInput = {}) {
   const i = await prisma.internship.findFirst({
-    where: { id, collegeId },
+    where: { id, collegeId, ...extra },
     include: {
-      logs: LOG_ORDER,
+      ...VIEW_INCLUDE,
       candidate: {
         select: {
           id: true,
@@ -401,12 +417,12 @@ function presentForCollege(i: Awaited<ReturnType<typeof ownCollegeInternship>>) 
   };
 }
 
-export async function listForCollege(collegeId: string, queue: Queue) {
+export async function listForCollege(collegeId: string, queue: Queue, extra: Prisma.InternshipWhereInput = {}) {
   const rows = await prisma.internship.findMany({
-    where: { collegeId },
+    where: { collegeId, ...extra },
     orderBy: [{ endDate: 'asc' }],
     include: {
-      logs: LOG_ORDER,
+      ...VIEW_INCLUDE,
       candidate: {
         select: {
           id: true,
@@ -443,8 +459,8 @@ export async function collegeSummary(collegeId: string) {
   return { ...counts, creditsAwarded, hoursLogged, logsToReview };
 }
 
-export async function getForCollege(collegeId: string, id: string) {
-  return presentForCollege(await ownCollegeInternship(collegeId, id));
+export async function getForCollege(collegeId: string, id: string, extra: Prisma.InternshipWhereInput = {}) {
+  return presentForCollege(await ownCollegeInternship(collegeId, id, extra));
 }
 
 /**
@@ -540,6 +556,10 @@ export async function setCredits(collegeId: string, id: string, credits: number)
 export async function complete(collegeId: string, id: string, input: { certificateUrl?: string }) {
   const i = await ownCollegeInternship(collegeId, id);
   if (!RUNNING.includes(i.status)) throw conflict('Only a running internship can be completed.');
+  // The faculty mentor's evaluation feeds the decision: no closing an internship they have not assessed.
+  if (i.facultyMentorId && i.evaluations.length === 0) {
+    throw conflict('The faculty mentor has not evaluated this internship yet. Ask them to, then complete it.');
+  }
   await prisma.internship.update({
     where: { id },
     data: {

@@ -2,7 +2,7 @@ import { Router, type Request } from 'express';
 import rateLimit from 'express-rate-limit';
 import { z } from 'zod';
 import { asyncHandler } from '../../middleware/errorHandler.js';
-import { requireCandidateId, requireCollegeId, requireRole } from '../../middleware/auth.js';
+import { currentScope, requireCandidateId, requireCollegeId, requireRole } from '../../middleware/auth.js';
 import { prisma } from '../../lib/prisma.js';
 import { requireModule } from '../tenants/tenant.context.js';
 import { can } from '../roles/can.js';
@@ -27,6 +27,19 @@ import {
   submitReview,
   withdraw,
 } from './internship.service.js';
+import {
+  EVAL_AREAS,
+  addEvaluation,
+  addMilestone,
+  assignFacultyMentor,
+  assignFacultyMentorMany,
+  collegeMentors,
+  mentorReviewLog,
+  mentorScope,
+  removeMilestone,
+  reviewMilestone,
+  submitMilestone,
+} from './mentoring.js';
 
 /**
  * NEP internships.
@@ -36,6 +49,7 @@ import {
  *                     credential. Rate-limited, and each link works once.
  *   /mine           - the student, where their institution has the module.
  *   /college        - the placement cell, only ever its own college's rows.
+ *   /mentor         - a faculty mentor, only ever the internships assigned to them.
  */
 export const internshipRouter = Router();
 
@@ -100,7 +114,14 @@ const logSchema = z.object({
   weekOf: date,
   hours: z.number().int().min(1, 'At least an hour.').max(80, 'More than 80 hours in a week is not a log, it is a typo.'),
   summary: z.string().trim().min(20, 'Say what you did - two or three sentences.').max(3000),
+  daysPresent: z.number().int().min(0).max(7, 'A week has seven days.').optional(),
 });
+
+const milestoneSchema = z.object({
+  title: z.string().trim().min(3, 'Name the milestone.').max(200),
+  dueDate: z.coerce.date({ invalid_type_error: 'Enter a date.' }),
+});
+const note = (min: number, max: number, message: string) => z.string().trim().min(min, message).max(max);
 
 async function studentScope(req: Request) {
   const candidateId = requireCandidateId(req);
@@ -174,6 +195,16 @@ mine.put(
   }),
 );
 
+/** POST /api/internships/mine/:id/milestones/:milestoneId/submit - hand a milestone in. */
+mine.post(
+  '/:id/milestones/:milestoneId/submit',
+  asyncHandler(async (req, res) => {
+    const input = z.object({ note: note(10, 3000, 'Say what you handed in - a line or two, and a link if there is one.') }).parse(req.body);
+    await submitMilestone(requireCandidateId(req), req.params.id!, req.params.milestoneId!, input.note);
+    res.json({ internships: await listMine(requireCandidateId(req)) });
+  }),
+);
+
 internshipRouter.use('/mine', mine);
 
 /* --- the college ------------------------------------------------------------------ */
@@ -193,6 +224,15 @@ college.get(
     const queue = queueSchema.parse(req.query.queue || undefined);
     const [internships, summary] = await Promise.all([listForCollege(collegeId, queue), collegeSummary(collegeId)]);
     res.json({ internships, summary });
+  }),
+);
+
+/** GET /api/internships/college/mentors - the college's team, who can be made faculty mentors. */
+college.get(
+  '/mentors',
+  can('student:read'),
+  asyncHandler(async (req, res) => {
+    res.json({ mentors: await collegeMentors(requireCollegeId(req)) });
   }),
 );
 
@@ -276,5 +316,144 @@ college.post(
   }),
 );
 
+/** PUT /api/internships/college/faculty-mentor { internshipIds, userId } - one mentor for many at once. */
+college.put(
+  '/faculty-mentor',
+  can('student:verify'),
+  asyncHandler(async (req, res) => {
+    const input = z.object({ internshipIds: z.array(z.string().min(1)).min(1).max(500), userId: z.string().min(1).nullable() }).parse(req.body);
+    const changed = await assignFacultyMentorMany(requireCollegeId(req), input.internshipIds, input.userId);
+    res.json({ changed });
+  }),
+);
+
+/** PUT /api/internships/college/:id/faculty-mentor - assign (or clear) the faculty mentor. */
+college.put(
+  '/:id/faculty-mentor',
+  can('student:verify'),
+  asyncHandler(async (req, res) => {
+    const input = z.object({ userId: z.string().min(1).nullable() }).parse(req.body);
+    const collegeId = requireCollegeId(req);
+    await assignFacultyMentor(collegeId, req.params.id!, input.userId);
+    res.json({ internship: await getForCollege(collegeId, req.params.id!) });
+  }),
+);
+
+/** POST /api/internships/college/:id/milestones */
+college.post(
+  '/:id/milestones',
+  can('student:verify'),
+  asyncHandler(async (req, res) => {
+    const collegeId = requireCollegeId(req);
+    await addMilestone({ collegeId }, req.params.id!, milestoneSchema.parse(req.body));
+    res.status(201).json({ internship: await getForCollege(collegeId, req.params.id!) });
+  }),
+);
+
+/** DELETE /api/internships/college/:id/milestones/:milestoneId */
+college.delete(
+  '/:id/milestones/:milestoneId',
+  can('student:verify'),
+  asyncHandler(async (req, res) => {
+    const collegeId = requireCollegeId(req);
+    await removeMilestone({ collegeId }, req.params.id!, req.params.milestoneId!);
+    res.json({ internship: await getForCollege(collegeId, req.params.id!) });
+  }),
+);
+
 internshipRouter.use('/college', college);
+
+/* --- the faculty mentor ------------------------------------------------------------ */
+
+const mentor = Router();
+mentor.use(requireRole('CAMPUS'), requireModule('compliance.internships'), can('internship:mentor'));
+
+/** Who is asking, and the internships they may see: only those assigned to them, at their college. */
+function asMentor(req: Request) {
+  const { userId } = currentScope(req);
+  const collegeId = requireCollegeId(req);
+  return { userId, collegeId, scope: mentorScope(userId, collegeId) };
+}
+
+const scoresSchema = z.object(
+  Object.fromEntries(EVAL_AREAS.map((a) => [a, z.number().int().min(1, 'Rate each area 1 to 5.').max(5, 'Rate each area 1 to 5.')])) as Record<
+    (typeof EVAL_AREAS)[number],
+    z.ZodNumber
+  >,
+);
+
+/** GET /api/internships/mentor - my mentees. */
+mentor.get(
+  '/',
+  asyncHandler(async (req, res) => {
+    const { collegeId, scope } = asMentor(req);
+    res.json({ internships: await listForCollege(collegeId, 'all', scope) });
+  }),
+);
+
+/** GET /api/internships/mentor/:id */
+mentor.get(
+  '/:id',
+  asyncHandler(async (req, res) => {
+    const { collegeId, scope } = asMentor(req);
+    res.json({ internship: await getForCollege(collegeId, req.params.id!, scope) });
+  }),
+);
+
+/** POST /api/internships/mentor/:id/logs/:logId/review - mark a week read, with a note. */
+mentor.post(
+  '/:id/logs/:logId/review',
+  asyncHandler(async (req, res) => {
+    const { userId, collegeId, scope } = asMentor(req);
+    const { note: text } = z.object({ note: z.string().trim().max(1000).optional() }).parse(req.body);
+    await mentorReviewLog(userId, collegeId, req.params.id!, req.params.logId!, text);
+    res.json({ internship: await getForCollege(collegeId, req.params.id!, scope) });
+  }),
+);
+
+/** POST /api/internships/mentor/:id/milestones - set a milestone. */
+mentor.post(
+  '/:id/milestones',
+  asyncHandler(async (req, res) => {
+    const { collegeId, scope } = asMentor(req);
+    await addMilestone(scope, req.params.id!, milestoneSchema.parse(req.body));
+    res.status(201).json({ internship: await getForCollege(collegeId, req.params.id!, scope) });
+  }),
+);
+
+/** DELETE /api/internships/mentor/:id/milestones/:milestoneId */
+mentor.delete(
+  '/:id/milestones/:milestoneId',
+  asyncHandler(async (req, res) => {
+    const { collegeId, scope } = asMentor(req);
+    await removeMilestone(scope, req.params.id!, req.params.milestoneId!);
+    res.json({ internship: await getForCollege(collegeId, req.params.id!, scope) });
+  }),
+);
+
+/** POST /api/internships/mentor/:id/milestones/:milestoneId/review - accept it, or send it back with what to change. */
+mentor.post(
+  '/:id/milestones/:milestoneId/review',
+  asyncHandler(async (req, res) => {
+    const { userId, collegeId, scope } = asMentor(req);
+    const input = z.object({ accept: z.boolean(), feedback: z.string().trim().max(2000).optional() }).parse(req.body);
+    await reviewMilestone(userId, collegeId, req.params.id!, req.params.milestoneId!, input);
+    res.json({ internship: await getForCollege(collegeId, req.params.id!, scope) });
+  }),
+);
+
+/** POST /api/internships/mentor/:id/evaluations - a periodic evaluation. */
+mentor.post(
+  '/:id/evaluations',
+  asyncHandler(async (req, res) => {
+    const { userId, collegeId, scope } = asMentor(req);
+    const input = z
+      .object({ scores: scoresSchema, note: note(20, 3000, 'Write a few sentences - the student and the college read this.') })
+      .parse(req.body);
+    await addEvaluation(userId, collegeId, req.params.id!, input);
+    res.status(201).json({ internship: await getForCollege(collegeId, req.params.id!, scope) });
+  }),
+);
+
+internshipRouter.use('/mentor', mentor);
 

@@ -4,8 +4,9 @@ import { CompanyStatus, TenantStatus } from '@prisma/client';
 import type { Role, User } from '@prisma/client';
 import { prisma } from '../../lib/prisma.js';
 import { unauthorized } from '../../lib/errors.js';
-import { readPermissions } from '../roles/can.js';
+import { companyMemberPermissions, readPermissions } from '../roles/can.js';
 import type { Permission } from '../roles/permissions.js';
+import { accessOf, type Access } from '../company/memberAccess.js';
 
 /**
  * Argon2id with deliberately non-default cost. These are the OWASP baseline
@@ -42,6 +43,12 @@ export interface SessionScope {
   tenantId?: string;
   /** Operations with no tenant: the people who onboard institutions. */
   isPlatform?: boolean;
+  /**
+   * A content author: operations with no tenant, but not the platform team.
+   * Kept apart on purpose, so every screen that admits the platform team
+   * goes on refusing them without having to know they exist.
+   */
+  isContentAuthor?: boolean;
 }
 
 export interface PublicUser {
@@ -54,6 +61,11 @@ export interface PublicUser {
   candidateId?: string;
   tenantId?: string;
   isPlatform?: boolean;
+  isContentAuthor?: boolean;
+  /** A company account's review status, so the app can show an on-hold company only its fix page. */
+  companyStatus?: CompanyStatus;
+  /** What a company account may use, area by area. The server checks it again on every request. */
+  companyAccess?: Access;
 
   /**
    * What this person may do, by name.
@@ -71,7 +83,7 @@ export interface PublicUser {
 
 /** What a session payload needs: the scope relations and the role on each. */
 const MEMBER_ROLE = {
-  select: { name: true, permissions: true, isActive: true },
+  select: { key: true, name: true, permissions: true, isActive: true },
 } as const;
 
 type MemberRole = { name: string; permissions: unknown; isActive: boolean } | null;
@@ -80,10 +92,11 @@ type UserWithScope = User & {
   campusMember: { collegeId: string; role: MemberRole; college?: { tenantId: string } } | null;
   companyMember: {
     companyId: string;
+    access: unknown;
     role: MemberRole;
     company?: { status: CompanyStatus; name: string; rejectionReason: string | null };
   } | null;
-  adminMember: { role: MemberRole; tenantId?: string | null } | null;
+  adminMember: { role: (MemberRole & { key?: string | null }) | null; tenantId?: string | null } | null;
   candidate: {
     id: string;
     college?: { tenantId: string } | null;
@@ -105,6 +118,7 @@ export const SCOPE_INCLUDE = {
   companyMember: {
     select: {
       companyId: true,
+      access: true,
       role: MEMBER_ROLE,
       // Read on every sign-in: a company waiting to be reviewed has no portal
       // to be let into yet.
@@ -124,6 +138,9 @@ export const SCOPE_INCLUDE = {
   },
 } as const;
 
+/** The role a content author holds. Matched on key, so renaming it changes nothing. */
+export const CONTENT_AUTHOR_ROLE = 'admin.content';
+
 export function scopeOf(user: UserWithScope): SessionScope {
   const scope: SessionScope = {};
   if (user.campusMember) {
@@ -140,7 +157,10 @@ export function scopeOf(user: UserWithScope): SessionScope {
     // Operations with no tenant is the platform team. Undefined (a membership
     // read without the column) is treated as a tenant admin, never as the
     // platform - the wider power has to be positively established.
-    if (user.adminMember.tenantId === null) scope.isPlatform = true;
+    if (user.adminMember.tenantId === null) {
+      if (user.adminMember.role?.key === CONTENT_AUTHOR_ROLE) scope.isContentAuthor = true;
+      else scope.isPlatform = true;
+    }
     else if (user.adminMember.tenantId) scope.tenantId = user.adminMember.tenantId;
   }
   return scope;
@@ -156,8 +176,13 @@ export function toPublicUser(user: UserWithScope): PublicUser {
     email: user.email,
     fullName: user.fullName,
     role: user.role,
-    permissions: readPermissions(role),
+    permissions:
+      user.companyMember && !user.adminMember && !user.campusMember
+        ? companyMemberPermissions(user.companyMember)
+        : readPermissions(role),
     roleName: role && role.isActive ? role.name : null,
+    ...(user.companyMember ? { companyAccess: accessOf(user.companyMember) } : {}),
+    ...(user.companyMember?.company ? { companyStatus: user.companyMember.company.status } : {}),
     ...scopeOf(user),
   };
 }
@@ -218,7 +243,10 @@ async function assertCompanyMayEnter(user: UserWithScope): Promise<void> {
       `${company.name} is still being reviewed. We will email you as soon as it is done, and you can sign in then.`,
     );
   }
-  if (company.status === CompanyStatus.REJECTED) {
+  // ON_HOLD is let in on purpose: Apli.ai asked them to fix their sign-up,
+  // and the app shows them only that page until they send it again. They
+  // still cannot publish - only VERIFIED can.
+    if (company.status === CompanyStatus.REJECTED) {
     throw unauthorized(
       company.rejectionReason
         ? `${company.name} was not accepted: ${company.rejectionReason}`

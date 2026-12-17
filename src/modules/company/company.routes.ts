@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { InviteKind, RoleScope } from '@prisma/client';
+import { InviteKind, Prisma, RoleScope } from '@prisma/client';
 import { prisma } from '../../lib/prisma.js';
 import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js';
 import { asyncHandler } from '../../middleware/errorHandler.js';
@@ -11,6 +11,8 @@ import { saveTenantAsset } from '../tenants/assets.js';
 import { imageUpload } from '../../lib/upload.js';
 import { canPublish, statusExplanation } from './verification.js';
 import { can, permissionsFor } from '../roles/can.js';
+import { AREAS, accessOf, accessSchema, atLeast, hasOwnerTitle, isOwner, memberRole, OWNER_ROLE_KEY, type Access } from './memberAccess.js';
+import { changeSchema, requestChange, withdrawChange } from './registrationChange.js';
 
 export const companyRouter = Router();
 
@@ -38,31 +40,78 @@ async function usableCompanyRole(roleId: string) {
   return role;
 }
 
-/** Does this role carry the run-the-account capability? */
-const managesTeam = (permissions: unknown) =>
-  Array.isArray(permissions) && (permissions as unknown[]).includes('team:manage');
+const GOVERNED_BY = { role: { select: { key: true, permissions: true, isActive: true } } } as const;
 
 /**
- * How many other people here could still manage the team.
+ * How many other Owners are left.
  *
- * Counted from permissions rather than from a role name: a company may have
- * been given more than one role that can manage its team, or have had one
- * renamed. What matters is that somebody is left who can, or the company is
- * locked out of its own account list for good.
+ * Counted from what they may do rather than from a role name: a company may
+ * have had its Owner role renamed. What matters is that somebody is left who
+ * holds everything, or the company is locked out of its own account for good.
  */
-async function otherAdminsAt(companyId: string, exceptId: string): Promise<number> {
+async function otherOwnersAt(companyId: string, exceptId: string): Promise<number> {
   const members = await prisma.companyMember.findMany({
-    where: { companyId, id: { not: exceptId } },
-    select: { role: { select: { permissions: true, isActive: true } } },
+    where: { companyId, id: { not: exceptId }, user: { isActive: true } },
+    select: { access: true, ...GOVERNED_BY },
   });
+  return members.filter(isOwner).length;
+}
 
-  return members.filter((m) => m.role.isActive && managesTeam(m.role.permissions)).length;
+/** The person asking, and what they hold. */
+async function actorOf(userId: string) {
+  const me = await prisma.companyMember.findUnique({ where: { userId }, include: GOVERNED_BY });
+  if (!me) throw forbidden('This account is not linked to a company.');
+  return { ...me, owner: isOwner(me), holds: accessOf(me) };
+}
+
+const within = (theirs: Access, mine: Access) => AREAS.every((a) => atLeast(mine[a], theirs[a]));
+
+/**
+ * Nobody hands out more than they hold. Somebody trusted with the team but not
+ * with offers cannot give offers away - to a colleague, or to themselves
+ * through one.
+ */
+function assertMayGive(actor: { owner: boolean; holds: Access }, { access, title }: { access: Access | null; title: boolean }) {
+  if (actor.owner) return;
+  if (title || !access) throw forbidden('Only an Owner with full access can make somebody an Owner.');
+  if (!within(access, actor.holds)) throw forbidden('You cannot give more access than you have yourself.');
+}
+
+/** Nor do they change or remove somebody who holds more than they do. */
+function assertMayChange(
+  actor: { id: string; owner: boolean; holds: Access },
+  member: { id: string } & Parameters<typeof hasOwnerTitle>[0],
+) {
+  if (actor.owner) return;
+  if (member.id === actor.id) throw forbidden('You cannot change your own access. Ask an Owner.');
+  if (hasOwnerTitle(member)) throw forbidden('Only an Owner with full access can change or remove an Owner.');
+  if (!within(accessOf(member), actor.holds)) {
+    throw forbidden('They have access you do not have, so only an Owner can change it.');
+  }
+}
+
+/**
+ * The access picked for them, the Owner role, or both: an Owner limited to
+ * what is ticked. An Owner with everything ticked is simply an Owner.
+ */
+const givenSchema = z
+  .object({ roleId: z.string().trim().min(1).optional(), access: accessSchema.optional() })
+  .refine((g) => Boolean(g.roleId || g.access), 'Choose what they can use.');
+
+async function givenOf(body: unknown) {
+  const given = givenSchema.parse(body);
+  if (!given.roleId) return { roleId: (await memberRole()).id, access: given.access!, title: false };
+
+  const role = await usableCompanyRole(given.roleId);
+  const title = role.key === OWNER_ROLE_KEY;
+  if (given.access && !title) throw badRequest('Only an Owner can have both a role and picked access.');
+  const everything = given.access && AREAS.every((a) => given.access![a] === 'full');
+  return { roleId: role.id, access: given.access && !everything ? given.access : null, title };
 }
 
 const inviteSchema = z.object({
   email: z.string().trim().toLowerCase().email('Enter a valid email address.'),
   invitedName: z.string().trim().max(120).optional().or(z.literal('')),
-  roleId: z.string().trim().min(1, 'Choose a role.'),
 });
 
 /** GET /api/company/overview */
@@ -112,16 +161,17 @@ companyRouter.get(
 /**
  * PATCH /api/company/profile - owners only
  *
- * Everything except the name. The name is what a student sees and what
- * operations verified; letting a company rename itself after approval would
- * make the whole review meaningless. Renaming goes through operations.
+ * Everything except what Apli.ai verified: the name, the registered name, the
+ * GSTIN and the CIN. Letting a company change those after approval would make
+ * the whole review meaningless; it asks for them through
+ * /registration-change instead.
  */
 companyRouter.patch(
   '/profile',
   can('company:profile'),
   asyncHandler(async (req, res) => {
     const companyId = await companyOf(req.session.userId!);
-    const data = companyProfileSchema.omit({ name: true }).partial().parse(req.body);
+    const data = companyProfileSchema.omit({ name: true, legalName: true, gstin: true, cin: true }).partial().parse(req.body);
 
     if (data.industryId) {
       const industry = await prisma.industry.findUnique({ where: { id: data.industryId } });
@@ -144,6 +194,31 @@ companyRouter.patch(
     res.json({
       company: { ...company, photos: photosOf(company.photos), isVerified: canPublish(company.status) },
     });
+  }),
+);
+
+/**
+ * POST /api/company/registration-change { name?, legalName?, gstin?, cin?, reason }
+ *
+ * Asks Apli.ai to change what it verified. Nothing changes until the team
+ * accepts it; one request waits at a time.
+ */
+companyRouter.post(
+  '/registration-change',
+  can('company:profile'),
+  asyncHandler(async (req, res) => {
+    const companyId = await companyOf(req.session.userId!);
+    res.status(201).json({ change: await requestChange(companyId, req.session.userId!, changeSchema.parse(req.body)) });
+  }),
+);
+
+/** DELETE /api/company/registration-change - takes the request back. */
+companyRouter.delete(
+  '/registration-change',
+  can('company:profile'),
+  asyncHandler(async (req, res) => {
+    await withdrawChange(await companyOf(req.session.userId!));
+    res.status(204).end();
   }),
 );
 
@@ -174,7 +249,7 @@ companyRouter.get(
   asyncHandler(async (req, res) => {
     const companyId = requireCompanyId(req);
 
-    const [members, invites] = await Promise.all([
+    const [members, invites, roles] = await Promise.all([
       prisma.companyMember.findMany({
         where: { companyId },
         orderBy: { createdAt: 'asc' },
@@ -183,7 +258,7 @@ companyRouter.get(
         // Permissions travel with the role so the screen can say which of
         // these people can manage the team, rather than the reader having to
         // know what each role name happens to carry.
-        role: { select: { id: true, name: true, permissions: true } },
+        role: { select: { id: true, key: true, name: true, permissions: true, isActive: true } },
       },
       }),
       prisma.invite.findMany({
@@ -194,21 +269,39 @@ companyRouter.get(
           email: true,
           invitedName: true,
           expiresAt: true,
-          role: { select: { id: true, name: true } },
+          role: { select: { id: true, key: true, name: true, permissions: true, isActive: true } },
+          companyAccess: true,
         },
       }),
+      // What can be handed out, each with what it lets a person do.
+      prisma.platformRole.findMany({
+        where: { scope: RoleScope.COMPANY, isActive: true },
+        select: { id: true, key: true, name: true, description: true, permissions: true },
+      }),
     ]);
+    const ORDER = ['company.owner', 'company.hiringmanager', 'company.recruiter', 'company.interviewer', 'company.viewer'];
+    roles.sort((a, b) => (ORDER.indexOf(a.key ?? '') + 1 || 99) - (ORDER.indexOf(b.key ?? '') + 1 || 99));
+
+    const me = members.find((m) => m.userId === req.session.userId);
 
     res.json({
+      roles,
       members: members.map((m) => ({
         id: m.id,
         role: m.role,
+        access: accessOf(m),
+        isOwner: hasOwnerTitle(m),
         isMe: m.userId === req.session.userId,
         user: m.user,
       })),
       // What this person may do, so the screen can hide what they cannot.
       myPermissions: await permissionsFor(req),
-      invites,
+      myAccess: me ? accessOf(me) : null,
+      iAmOwner: Boolean(me && isOwner(me)),
+      invites: invites.map(({ companyAccess, role, ...i }) => {
+        const as = { access: companyAccess, role };
+        return { ...i, role: role && { id: role.id, name: role.name }, access: accessOf(as), isOwner: hasOwnerTitle(as) };
+      }),
     });
   }),
 );
@@ -218,16 +311,19 @@ companyRouter.post(
   '/team/invites',
   can('team:manage'),
   asyncHandler(async (req, res) => {
-    const companyId = await companyOf(req.session.userId!);
+    const actor = await actorOf(req.session.userId!);
+    const companyId = actor.companyId;
     const data = inviteSchema.parse(req.body);
-    const role = await usableCompanyRole(data.roleId);
+    const given = await givenOf(req.body);
+    assertMayGive(actor, given);
 
     const { invite, token } = await createInvite({
       kind: InviteKind.COMPANY_MEMBER,
       email: data.email,
       invitedName: data.invitedName ? data.invitedName : undefined,
       companyId,
-      roleId: role.id,
+      roleId: given.roleId,
+      companyAccess: given.access ?? undefined,
       sentById: req.session.userId!,
     });
 
@@ -236,7 +332,6 @@ companyRouter.post(
         id: invite.id,
         email: invite.email,
         invitedName: invite.invitedName,
-        role: { id: role.id, name: role.name },
         expiresAt: invite.expiresAt,
       },
       link: inviteLinkFor(token),
@@ -273,34 +368,37 @@ companyRouter.patch(
   '/team/:memberId',
   can('team:manage'),
   asyncHandler(async (req, res) => {
-    const companyId = await companyOf(req.session.userId!);
-    const { roleId } = z.object({ roleId: z.string().trim().min(1, 'Choose a role.') }).parse(req.body);
+    const actor = await actorOf(req.session.userId!);
+    const companyId = actor.companyId;
 
     const member = await prisma.companyMember.findFirst({
       where: { id: req.params.memberId, companyId },
-      include: { role: { select: { permissions: true } } },
+      include: GOVERNED_BY,
     });
     if (!member) throw notFound('No such team member.');
 
-    const role = await usableCompanyRole(roleId);
+    const given = await givenOf(req.body);
+    assertMayChange(actor, member);
+    assertMayGive(actor, given);
 
+    const role = await prisma.platformRole.findUniqueOrThrow({ where: { id: given.roleId } });
     if (
-      managesTeam(member.role.permissions) &&
-      !managesTeam(role.permissions) &&
-      (await otherAdminsAt(companyId, member.id)) === 0
+      isOwner(member) &&
+      !isOwner({ access: given.access, role }) &&
+      (await otherOwnersAt(companyId, member.id)) === 0
     ) {
-      throw conflict(
-        'This is the only person who can manage the team. Give somebody else a role that can, first.',
-      );
+      throw conflict('This is the only person who can manage the team as Owner with full access. Give somebody else that first.');
     }
 
     const updated = await prisma.companyMember.update({
       where: { id: member.id },
-      data: { roleId: role.id },
-      include: { role: { select: { id: true, name: true, permissions: true } } },
+      data: { roleId: given.roleId, access: given.access ?? Prisma.DbNull },
+      include: { role: { select: { id: true, key: true, name: true, permissions: true, isActive: true } } },
     });
 
-    res.json({ member: { id: updated.id, role: updated.role } });
+    res.json({
+      member: { id: updated.id, role: updated.role, access: accessOf(updated), isOwner: hasOwnerTitle(updated) },
+    });
   }),
 );
 
@@ -309,18 +407,20 @@ companyRouter.delete(
   '/team/:memberId',
   can('team:manage'),
   asyncHandler(async (req, res) => {
-    const companyId = await companyOf(req.session.userId!);
+    const actor = await actorOf(req.session.userId!);
+    const companyId = actor.companyId;
 
     const member = await prisma.companyMember.findFirst({
       where: { id: req.params.memberId, companyId },
-      include: { role: { select: { permissions: true } } },
+      include: GOVERNED_BY,
     });
     if (!member) throw notFound('No such team member.');
     if (member.userId === req.session.userId) {
       throw forbidden('You cannot remove yourself from the team.');
     }
-    if (managesTeam(member.role.permissions) && (await otherAdminsAt(companyId, member.id)) === 0) {
-      throw conflict('This is the only person who can manage the team.');
+    assertMayChange(actor, member);
+    if (isOwner(member) && (await otherOwnersAt(companyId, member.id)) === 0) {
+      throw conflict('This is the only person who can manage the team as Owner.');
     }
 
     await prisma.companyMember.delete({ where: { id: member.id } });

@@ -89,7 +89,10 @@ export async function openSession(req: Request, user: ScopedUser): Promise<void>
   if (scope.companyId) req.session.companyId = scope.companyId;
   if (scope.candidateId) req.session.candidateId = scope.candidateId;
 
-  if (scope.isPlatform) {
+  if (scope.isContentAuthor) {
+    // No institution to stand in, and not the platform team.
+    req.session.isContentAuthor = true;
+  } else if (scope.isPlatform) {
     req.session.isPlatform = true;
     const acting = await defaultActingTenant();
     if (acting) req.session.tenantId = acting;
@@ -123,7 +126,12 @@ export async function describeSession(req: Request, user: ScopedUser): Promise<S
     : null;
 
   return {
-    user: { ...base, tenantId: tenant?.id, isPlatform: req.session.isPlatform === true },
+    user: {
+      ...base,
+      tenantId: tenant?.id,
+      isPlatform: req.session.isPlatform === true,
+      isContentAuthor: req.session.isContentAuthor === true,
+    },
     tenant,
     // A student with no institution gets the open set rather than nothing.
     modules: tenant

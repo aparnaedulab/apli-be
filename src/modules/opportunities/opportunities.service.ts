@@ -6,6 +6,7 @@ import {
   Prisma,
 } from '@prisma/client';
 import { prisma } from '../../lib/prisma.js';
+import { membersWith } from '../company/memberAccess.js';
 import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js';
 import { tenantHasModule } from '../tenants/tenant.context.js';
 import { companyMayReach, needsApprovalMessage } from '../companyAccess/companyAccess.service.js';
@@ -43,7 +44,7 @@ export async function verifiedCompanyOrThrow(companyId: string) {
 }
 
 async function notifyCompany(companyId: string, data: { type: string; title: string; body?: string; link: string; payload?: Prisma.InputJsonValue }) {
-  const members = await prisma.companyMember.findMany({ where: { companyId }, select: { userId: true } });
+  const members = (await membersWith(companyId, ['jobs'])).map((userId) => ({ userId }));
   if (members.length === 0) return;
   await prisma.notification.createMany({
     data: members.map((m) => ({

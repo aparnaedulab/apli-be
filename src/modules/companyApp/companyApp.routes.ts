@@ -2,17 +2,23 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { asyncHandler } from '../../middleware/errorHandler.js';
 import { badRequest } from '../../lib/errors.js';
-import { imageUpload } from '../../lib/upload.js';
+import { prisma } from '../../lib/prisma.js';
+import { accessOf, NO_ACCESS } from '../company/memberAccess.js';
+import { imageUpload, postMediaUpload } from '../../lib/upload.js';
+import { simulationMediaSchema, taskMediaSchema } from './media.js';
+import { fileTypesSchema } from './fileTypes.js';
 import { saveTenantAsset } from '../tenants/assets.js';
 import { handInKindsSchema, pagesSchema } from './pages.js';
 import { simulationAnalytics } from './analytics.js';
+import { dashboard } from './dashboard.js';
+import { workDesk } from './simulationDesk.js';
+import { companyStudent, hiringToday, workByStudent } from './students.js';
 import { companyOffers, offerSchema, sendOffer, withdrawOffer } from './offers.js';
 import { requireCompanyId, requireRole } from '../../middleware/auth.js';
 import { requirePlatform } from '../tenants/tenant.context.js';
 import {
   checkSimulation,
   companyReview,
-  companyReviewQueue,
   createSimulation,
   deleteSimulation,
   getSimulation,
@@ -66,6 +72,8 @@ const simulationSchema = z.object({
     )
     .optional()
     .nullable(),
+  // More pictures and videos, after the cover and the intro video.
+  media: simulationMediaSchema,
   field: z.string().trim().min(1, 'Pick the field it belongs to.').max(80),
   level: z.enum(['BEGINNER', 'INTERMEDIATE', 'ADVANCED']),
   hours: z.coerce.number().int().min(1, 'At least an hour.').max(20, 'At most 20 hours - keep it short.'),
@@ -91,17 +99,73 @@ const simulationSchema = z.object({
           .default([]),
         pages: pagesSchema,
         handInKinds: handInKindsSchema,
+        // Videos and pictures that explain this task, each with its explanation.
+        media: taskMediaSchema,
+        // Which files a hand-in may be, when files are allowed.
+        fileTypes: fileTypesSchema,
         minutes: z.coerce.number().int().min(10, 'At least 10 minutes.').max(480, 'At most 8 hours a task.'),
       }),
     )
     .max(8, 'Up to eight tasks.'),
 });
 
+/** What the person asking may use, read fresh. */
+async function accessFor(userId: string) {
+  const member = await prisma.companyMember.findUnique({
+    where: { userId },
+    select: { access: true, role: { select: { permissions: true, isActive: true } } },
+  });
+  return member ? accessOf(member) : NO_ACCESS;
+}
+
 /** GET /api/company-app/overview */
 companyAppRouter.get(
   '/overview',
   asyncHandler(async (req, res) => {
-    res.json(await overview(requireCompanyId(req)));
+    const companyId = requireCompanyId(req);
+    const access = await accessFor(req.session.userId!);
+    const o = await overview(companyId);
+    // Numbers and names only from the areas this person can open.
+    const zero = <T extends object>(x: T) => Object.fromEntries(Object.keys(x).map((k) => [k, 0])) as T;
+    res.json({
+      ...o,
+      simulations: access.simulations === 'none' ? zero(o.simulations) : o.simulations,
+      students: access.work === 'none' ? zero(o.students) : o.students,
+      waiting: access.work === 'none' ? [] : o.waiting,
+      access,
+    });
+  }),
+);
+
+/** GET /api/company-app/dashboard - the overview's charts: weeks of activity, where applicants stand, the week ahead. */
+companyAppRouter.get(
+  '/dashboard',
+  asyncHandler(async (req, res) => {
+    res.json(await dashboard(requireCompanyId(req), await accessFor(req.session.userId!)));
+  }),
+);
+
+/** GET /api/company-app/today - what is waiting for the company, from the areas this person can open. */
+companyAppRouter.get(
+  '/today',
+  asyncHandler(async (req, res) => {
+    res.json(await hiringToday(requireCompanyId(req), await accessFor(req.session.userId!)));
+  }),
+);
+
+/** GET /api/company-app/students - the work each student has shown the company, in a line each. */
+companyAppRouter.get(
+  '/students',
+  asyncHandler(async (req, res) => {
+    res.json({ work: await workByStudent(requireCompanyId(req)) });
+  }),
+);
+
+/** GET /api/company-app/students/:id - one student: applications, work, interviews and offers. */
+companyAppRouter.get(
+  '/students/:id',
+  asyncHandler(async (req, res) => {
+    res.json(await companyStudent(requireCompanyId(req), id.parse(req.params.id), await accessFor(req.session.userId!)));
   }),
 );
 
@@ -130,6 +194,23 @@ companyAppRouter.post(
     requireCompanyId(req);
     if (!req.file) throw badRequest('Choose a picture to upload.');
     res.status(201).json({ url: await saveTenantAsset('cover', req.file.buffer) });
+  }),
+);
+
+/**
+ * POST /api/company-app/uploads/media?kind=image|video - a picture or a video
+ * for a simulation or one of its tasks; returns its address. Nothing changes
+ * on the simulation until it is saved with that address.
+ */
+companyAppRouter.post(
+  '/uploads/media',
+  postMediaUpload.single('file'),
+  asyncHandler(async (req, res) => {
+    requireCompanyId(req);
+    const kind = req.query.kind === 'video' ? 'video' : req.query.kind === 'image' ? 'photo' : null;
+    if (!kind) throw badRequest('Upload a picture or a video.');
+    if (!req.file) throw badRequest(kind === 'video' ? 'Choose a video to upload.' : 'Choose a picture to upload.');
+    res.status(201).json({ url: await saveTenantAsset(kind, req.file.buffer) });
   }),
 );
 
@@ -190,7 +271,7 @@ const decisionSchema = z.object({
 companyAppRouter.get(
   '/reviews',
   asyncHandler(async (req, res) => {
-    res.json({ reviews: await companyReviewQueue(requireCompanyId(req)) });
+    res.json({ reviews: await workDesk(requireCompanyId(req)) });
   }),
 );
 
@@ -200,7 +281,7 @@ companyAppRouter.post(
   asyncHandler(async (req, res) => {
     const companyId = requireCompanyId(req);
     await companyReview(companyId, req.session.userId!, id.parse(req.params.runId), decisionSchema.parse(req.body));
-    res.json({ reviews: await companyReviewQueue(companyId) });
+    res.json({ reviews: await workDesk(companyId) });
   }),
 );
 
@@ -233,7 +314,7 @@ companyAppRouter.post(
 companyAppRouter.post(
   '/offers/:id/withdraw',
   asyncHandler(async (req, res) => {
-    res.json({ offers: await withdrawOffer(requireCompanyId(req), id.parse(req.params.id)) });
+    res.json({ offers: await withdrawOffer(requireCompanyId(req), id.parse(req.params.id), req.session.userId!) });
   }),
 );
 

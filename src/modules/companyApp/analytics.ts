@@ -1,6 +1,7 @@
 import { RunStatus } from '@prisma/client';
 import { prisma } from '../../lib/prisma.js';
 import { notFound } from '../../lib/errors.js';
+import { QUIET_AFTER, simulationOpens, stoppedAt } from './simulationDesk.js';
 import { inWords, mark, readPages, type Answers, type CheckPage } from './pages.js';
 
 /**
@@ -16,7 +17,7 @@ import { inWords, mark, readPages, type Answers, type CheckPage } from './pages.
 
 const DAY = 24 * 60 * 60 * 1000;
 /** Working, but nothing done for this long: probably stopped. */
-const STALLED_AFTER_DAYS = 14;
+const STALLED_AFTER_DAYS = QUIET_AFTER / DAY;
 const WEEKS = 12;
 /** The biggest groups by name; the rest together as "Others". */
 const TOP = 6;
@@ -115,8 +116,12 @@ export async function simulationAnalytics(companyId: string, id: string, now = n
     .filter((r) => r.completedAt)
     .map((r) => Math.max(0, (r.completedAt!.getTime() - r.startedAt.getTime()) / DAY));
   const stars = runs.map((r) => r.review?.stars).filter((s): s is number => typeof s === 'number');
+  const waiting = runs.filter((r) => r.status === RunStatus.IN_REVIEW).map((r) => r.submittedAt);
   const status = {
+    ...(await simulationOpens([sim.id])).get(sim.id)!,
     started: runs.length,
+    stoppedAt: stoppedAt(runs, sim.tasks).at,
+    waitingSince: waiting.sort((a, b) => Number(a) - Number(b))[0] ?? null,
     working: count(RunStatus.ACTIVE),
     stalled: runs.filter((r) => r.status === RunStatus.ACTIVE && r.lastActiveAt < stalledBefore).length,
     toReview: count(RunStatus.IN_REVIEW),

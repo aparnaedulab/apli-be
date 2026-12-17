@@ -1,11 +1,13 @@
+import { noteSimulationOpened } from '../companyApp/simulationDesk.js';
 import { Router } from 'express';
 import { z } from 'zod';
 import { isSupportedCountry, parsePhoneNumberFromString, type CountryCode } from 'libphonenumber-js';
 import { asyncHandler } from '../../middleware/errorHandler.js';
 import { requireCandidateId, requireRole } from '../../middleware/auth.js';
 import { badRequest } from '../../lib/errors.js';
-import { documentUpload } from '../../lib/upload.js';
-import { ASSET_ROUTE, saveTenantAsset, sniffDocument, sniffImage } from '../tenants/assets.js';
+import { postMediaUpload } from '../../lib/upload.js';
+import { ASSET_ROUTE, isWorkFileRef } from '../tenants/assets.js';
+import { DEFAULT_FILE_TYPES, saveWorkFile } from '../companyApp/fileTypes.js';
 import { requirePlatform } from '../tenants/tenant.context.js';
 import { activeInterests } from '../students/lists.js';
 import { answersSchema } from '../companyApp/pages.js';
@@ -29,6 +31,7 @@ import {
   simulationDetail,
   startSimulation,
   submitTask,
+  taskFileTypes,
 } from './studentApp.service.js';
 
 /**
@@ -66,7 +69,11 @@ studentAppRouter.get(
 studentAppRouter.get(
   '/simulations/:slug',
   asyncHandler(async (req, res) => {
-    res.json(await simulationDetail(requireCandidateId(req), req.params.slug!));
+    const candidateId = requireCandidateId(req);
+    const detail = await simulationDetail(candidateId, req.params.slug!);
+    // Counted for the company; never worth failing the page over.
+    await noteSimulationOpened(req.params.slug!, candidateId).catch((e) => console.error('Could not count a simulation being opened:', e));
+    res.json(detail);
   }),
 );
 
@@ -93,26 +100,23 @@ studentAppRouter.put(
 );
 
 /**
- * POST /api/student-app/uploads - a file for a hand-in: a PDF, or a picture.
+ * POST /api/student-app/uploads?slug=&task= - a file for a task's hand-in.
  *
- * What it is is read from its bytes, not its name. Only PDF, PNG, JPG and
- * WebP: no SVG, which can carry scripts, and no office files, which look
- * different in every reader.
+ * Which kinds are taken is the company's choice for that task (PDF and
+ * pictures when it has not chosen). What a file is is read from its bytes,
+ * not its name; old Office formats and files with macros are refused, and
+ * spreadsheets, documents, decks and ZIPs are only ever served as downloads.
  */
 studentAppRouter.post(
   '/uploads',
-  documentUpload.single('file'),
+  postMediaUpload.single('file'),
   asyncHandler(async (req, res) => {
-    requireCandidateId(req);
+    const candidateId = requireCandidateId(req);
     if (!req.file) throw badRequest('Choose a file to upload.');
-    const buf = req.file.buffer;
-    const image = sniffImage(buf);
-    const url = sniffDocument(buf)
-      ? await saveTenantAsset('resume', buf)
-      : image && ['png', 'jpg', 'webp'].includes(image.ext)
-        ? await saveTenantAsset('photo', buf)
-        : null;
-    if (!url) throw badRequest('Upload a PDF, or a PNG, JPG or WebP picture.');
+    const slug = typeof req.query.slug === 'string' ? req.query.slug : '';
+    const task = typeof req.query.task === 'string' ? req.query.task : '';
+    const types = slug && task ? await taskFileTypes(candidateId, slug, task) : DEFAULT_FILE_TYPES;
+    const url = await saveWorkFile(req.file.buffer, types);
     const name = (req.file.originalname || 'file').replace(/[\u0000-\u001f]/g, '').slice(0, 200);
     res.status(201).json({ url, name });
   }),
@@ -129,7 +133,7 @@ studentAppRouter.post(
 /** A file a student hands in: one they uploaded here, never an address from elsewhere. */
 const OWN_FILE = (v: string) => {
   const name = v.startsWith(`${ASSET_ROUTE}/`) ? v.slice(ASSET_ROUTE.length + 1) : '';
-  return /^[\w-]+\.(pdf|png|jpg|webp)$/.test(name);
+  return /^[\w-]+\.(pdf|png|jpg|webp|mp4|webm|mov)$/.test(name) || isWorkFileRef(v);
 };
 
 const handInSchema = z.object({
@@ -168,8 +172,8 @@ const explainSchema = z.object({
 studentAppRouter.post(
   '/simulations/:slug/tasks/:taskId/checks/:pageId',
   asyncHandler(async (req, res) => {
-    const { answers } = z.object({ answers: answersSchema }).parse(req.body);
-    res.json(await answerCheck(requireCandidateId(req), req.params.slug!, req.params.taskId!, req.params.pageId!, answers));
+    const { answers, trace } = z.object({ answers: answersSchema, trace: z.unknown().optional() }).parse(req.body);
+    res.json(await answerCheck(requireCandidateId(req), req.params.slug!, req.params.taskId!, req.params.pageId!, answers, trace));
   }),
 );
 

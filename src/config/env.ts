@@ -178,6 +178,20 @@ const schema = z.object({
    * the portal changes.
    */
   ANTHROPIC_API_KEY: optional(z.string().trim().min(1)),
+
+  /**
+   * Optional. The Edulab model (an Ollama-style /api/chat endpoint). When its
+   * key is set it answers every AI request in place of Claude; with no key the
+   * portal uses Claude if that key is set, and the built-in feedback if not.
+   */
+  EDULAB_URL: z.preprocess(
+    (v) => (v === '' || v === undefined ? 'http://192.168.90.73:11434/api/chat' : v),
+    z.string().trim().url('EDULAB_URL must be a full URL.'),
+  ),
+  EDULAB_API_KEY: optional(z.string().trim().min(1)),
+  EDULAB_MODEL: z.preprocess((v) => (v === '' || v === undefined ? 'edulab/edulab1' : v), z.string().trim().min(1)),
+  /** Seconds to wait for one Edulab reply before falling back. */
+  EDULAB_TIMEOUT: z.preprocess((v) => (v === '' || v === undefined ? 60 : v), z.coerce.number().int().min(5).max(600)),
   /** The model that reviews mock-interview answers, when a key is set. */
   MOCK_INTERVIEW_MODEL: z.preprocess(
     (v) => (v === '' || v === undefined ? 'claude-opus-5' : v),

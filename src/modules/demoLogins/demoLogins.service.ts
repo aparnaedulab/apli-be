@@ -166,6 +166,12 @@ async function buildDemoPack() {
     await prisma.adminMember.create({ data: { userId: u.id, roleId: await roleId(key), tenantId: tenant.id } });
   }
 
+  // A content author belongs to no institution: they write for the platform's library.
+  {
+    const u = await user(scenario('author'), Role.ADMIN);
+    await prisma.adminMember.create({ data: { userId: u.id, roleId: await roleId('admin.content'), tenantId: null } });
+  }
+
   const eng = await prisma.college.create({
     data: { tenantId: tenant.id, name: 'Demo College of Engineering', code: 'DEMO-ENG', city: 'Pune', state: 'Maharashtra', affiliation: 'Apli Demo University', naacGrade: 'A', isVerified: true },
   });
@@ -224,7 +230,7 @@ async function buildDemoPack() {
         state: 'Maharashtra',
         about: extra.about,
         headline: extra.about.split('.')[0],
-        gstin: '27AAAAA0000A1Z5',
+        gstin: '27AAAAA0000A1Z2',
         status,
         appliedAt: ago(status === CompanyStatus.PENDING ? 1 : 90),
         reviewedAt: status === CompanyStatus.VERIFIED ? ago(85) : null,

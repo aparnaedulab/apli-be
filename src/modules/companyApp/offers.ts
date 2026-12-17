@@ -1,15 +1,17 @@
-import { CompanyStatus, InternshipOfferStatus, RunStatus, type Prisma } from '@prisma/client';
+import { ApplicationStatus, CompanyStatus, InternshipOfferStatus, RunStatus, type Prisma } from '@prisma/client';
 import { z } from 'zod';
 import { prisma } from '../../lib/prisma.js';
 import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js';
+import { advanceToOffer, canMove, canReachOffer, transition } from '../applications/state.js';
 
 /**
- * Internship offers: a company offers one student an internship, usually on
- * the strength of their work on its simulation.
+ * Offers: a company offers one student an internship or a job, usually on
+ * the strength of their work on its simulation or after its interviews.
  *
- * A company can only offer to a student who has shown it their work - handed
- * a simulation in for its review, shared it with the company, or sent it a
- * test. Everyone else is a number in its analytics, not a name it can reach.
+ * A company can only offer to a student who came to it: one who has shown it
+ * their work - handed a simulation in for its review, shared it with the
+ * company, or sent it a test - or who applied for one of its jobs. An offer
+ * that answers an application moves it along, so both always agree. Everyone else is a number in its analytics, not a name it can reach.
  * Every offer carries the company's promise that the student pays nothing.
  */
 
@@ -26,19 +28,37 @@ export const offerSchema = z
     candidateId: z.string().min(1).max(40),
     /** The simulation work that led to it, when there was one. */
     runId: z.string().min(1).max(40).optional().nullable(),
+    /** The application it answers, when there is one. */
+    applicationId: z.string().min(1).max(40).optional().nullable(),
+    kind: z.enum(['INTERNSHIP', 'JOB']).default('INTERNSHIP'),
     role: z.string().trim().min(3, 'Name the role.').max(120),
     about: z.string().trim().min(40, 'Say what they will do - a few sentences.').max(4000),
     workMode: z.enum(WORK_MODES),
     city: z.string().trim().max(80).optional().nullable(),
-    months: z.coerce.number().int().min(1, 'At least a month.').max(12, 'Up to twelve months.'),
+    months: z.coerce.number().int().min(1, 'At least a month.').max(36, 'Up to three years.').optional().nullable(),
     startsOn: ymd.optional().nullable(),
     stipend: z.coerce.number().int().min(0).max(1_000_000).optional().nullable(),
+    /** Rupees a year, for a job. */
+    ctc: z.coerce.number().int().min(1).max(100_000_000).optional().nullable(),
+    fixedCtc: z.coerce.number().int().min(1).max(100_000_000).optional().nullable(),
+    conditions: z.string().trim().max(1000).optional().nullable(),
     respondBy: ymd,
     noFee: z.literal(true, { errorMap: () => ({ message: 'Confirm the student pays nothing.' }) }),
   })
   .superRefine((o, ctx) => {
     if (o.workMode !== 'REMOTE' && !o.city?.trim()) {
       ctx.addIssue({ code: 'custom', path: ['city'], message: 'Say which city.' });
+    }
+    if (o.kind === 'INTERNSHIP') {
+      if (!o.months) ctx.addIssue({ code: 'custom', path: ['months'], message: 'Say how many months.' });
+      else if (o.months > 12) ctx.addIssue({ code: 'custom', path: ['months'], message: 'Up to twelve months.' });
+    } else {
+      // A job is always paid, by the year or by the month, and says when it starts.
+      if (!o.ctc && !o.stipend) ctx.addIssue({ code: 'custom', path: ['ctc'], message: 'Say what it pays.' });
+      if (o.ctc && o.fixedCtc && o.fixedCtc > o.ctc) {
+        ctx.addIssue({ code: 'custom', path: ['fixedCtc'], message: 'The fixed part cannot be more than the whole.' });
+      }
+      if (!o.startsOn) ctx.addIssue({ code: 'custom', path: ['startsOn'], message: 'Give the joining date.' });
     }
     const today = new Date(new Date().toISOString().slice(0, 10));
     if (o.respondBy < today) ctx.addIssue({ code: 'custom', path: ['respondBy'], message: 'Give them until today or later.' });
@@ -80,6 +100,11 @@ export async function hasShownWork(companyId: string, candidateId: string) {
 
 const OFFER_SELECT = {
   id: true,
+  kind: true,
+  ctc: true,
+  fixedCtc: true,
+  conditions: true,
+  applicationId: true,
   role: true,
   about: true,
   workMode: true,
@@ -112,9 +137,21 @@ function shape(o: OfferRow) {
 
 export async function sendOffer(companyId: string, userId: string, input: OfferInput) {
   const company = await prisma.company.findUnique({ where: { id: companyId }, select: { status: true, name: true } });
-  if (company?.status !== CompanyStatus.VERIFIED) throw forbidden('Your company is not verified yet, so it cannot offer internships.');
-  if (!(await hasShownWork(companyId, input.candidateId))) {
-    throw forbidden('You can offer an internship only to a student who has shown you their work.');
+  if (company?.status !== CompanyStatus.VERIFIED) throw forbidden('Your company is not verified yet, so it cannot make offers.');
+  const application = input.applicationId
+    ? await prisma.application.findFirst({
+        where: { id: input.applicationId, candidateId: input.candidateId, job: { companyId } },
+        select: { id: true, status: true },
+      })
+    : null;
+  if (input.applicationId && !application) throw badRequest('That application is not for one of your jobs.');
+  if (application && !canReachOffer(application.status)) {
+    throw conflict('That application is already closed, so it cannot be offered the job.');
+  }
+  const applied =
+    application !== null || (await prisma.application.count({ where: { candidateId: input.candidateId, job: { companyId } } })) > 0;
+  if (!applied && !(await hasShownWork(companyId, input.candidateId))) {
+    throw forbidden('You can make an offer only to a student who has shown you their work or applied for one of your jobs.');
   }
   if (input.runId) {
     const run = await prisma.workSimulationRun.findFirst({
@@ -135,35 +172,41 @@ export async function sendOffer(companyId: string, userId: string, input: OfferI
       companyId,
       candidateId: input.candidateId,
       runId: input.runId ?? null,
+      applicationId: application?.id ?? null,
+      kind: input.kind,
       sentById: userId,
       role: input.role,
       about: input.about,
       workMode: input.workMode,
       city: input.workMode === 'REMOTE' ? input.city?.trim() || null : input.city!.trim(),
-      months: input.months,
+      months: input.months ?? null,
       startsOn: input.startsOn ?? null,
       stipend: input.stipend ?? null,
+      ctc: input.kind === 'JOB' ? (input.ctc ?? null) : null,
+      fixedCtc: input.kind === 'JOB' && input.ctc ? (input.fixedCtc ?? null) : null,
+      conditions: input.conditions || null,
       respondBy: input.respondBy,
       noFeeAt: new Date(),
     },
     select: { id: true },
   });
+  if (application) await advanceToOffer(application.id, application.status, userId);
   await prisma.notification.create({
     data: {
       userId: candidate.userId,
       type: 'internship-offer',
-      title: `${company.name} offered you an internship: ${input.role}`,
-      link: '/student/jobs',
+      title: `${company.name} offered you ${input.kind === 'JOB' ? 'a job' : 'an internship'}: ${input.role}`,
+      link: '/student/jobs?tab=offers',
       payload: { offerId: offer.id },
     },
   });
   return companyOffers(companyId);
 }
 
-/** Every offer the company has made, newest first, with who it went to. */
-export async function companyOffers(companyId: string) {
+/** Every offer the company has made, newest first, with who it went to. Or only one student's. */
+export async function companyOffers(companyId: string, candidateId?: string) {
   const rows = await prisma.internshipOffer.findMany({
-    where: { companyId },
+    where: { companyId, ...(candidateId ? { candidateId } : {}) },
     orderBy: { createdAt: 'desc' },
     select: {
       ...OFFER_SELECT,
@@ -197,11 +240,24 @@ export async function companyOffers(companyId: string) {
 }
 
 /** Takes back an offer still waiting for an answer. */
-export async function withdrawOffer(companyId: string, id: string) {
-  const offer = await prisma.internshipOffer.findFirst({ where: { id, companyId }, select: { status: true } });
+export async function withdrawOffer(companyId: string, id: string, userId: string | null = null) {
+  const offer = await prisma.internshipOffer.findFirst({
+    where: { id, companyId },
+    select: { status: true, application: { select: { id: true, status: true } } },
+  });
   if (!offer) throw notFound('No such offer.');
   if (offer.status !== InternshipOfferStatus.SENT) throw conflict('Only an offer waiting for an answer can be withdrawn.');
   await prisma.internshipOffer.update({ where: { id }, data: { status: InternshipOfferStatus.WITHDRAWN } });
+  // The application goes back to where it was: in the rounds, still undecided.
+  if (offer.application?.status === ApplicationStatus.OFFERED) {
+    await transition({
+      applicationId: offer.application.id,
+      to: ApplicationStatus.IN_ROUND,
+      actorId: userId,
+      note: 'The company took its offer back.',
+      quiet: true,
+    });
+  }
   return companyOffers(companyId);
 }
 
@@ -235,15 +291,34 @@ export const respondSchema = z.object({
   note: z.string().trim().max(500).optional(),
 });
 
-export async function respondToOffer(candidateId: string, id: string, input: z.infer<typeof respondSchema>) {
+export async function respondToOffer(
+  candidateId: string,
+  id: string,
+  input: z.infer<typeof respondSchema>,
+  userId: string | null = null,
+) {
   const offer = await prisma.internshipOffer.findFirst({
     where: { id, candidateId },
-    select: { status: true, respondBy: true, role: true, sentById: true, candidate: { select: { user: { select: { fullName: true } } } } },
+    select: { status: true, respondBy: true, role: true, sentById: true, application: { select: { id: true, status: true } }, candidate: { select: { user: { select: { fullName: true } } } } },
   });
   if (!offer || offer.status === InternshipOfferStatus.WITHDRAWN) throw notFound('No such offer.');
   if (offer.status !== InternshipOfferStatus.SENT) throw conflict('You have already answered this offer.');
   if (lapsed(offer)) throw conflict('This offer has passed its reply-by date. Write to the company if you are still interested.');
   const accepted = input.decision === 'accept';
+  // The application first: accepting it is what closes their others in the season.
+  if (offer.application) {
+    const to = accepted ? ApplicationStatus.ACCEPTED : ApplicationStatus.DECLINED;
+    if (canMove(offer.application.status, to)) {
+      await transition({
+        applicationId: offer.application.id,
+        to,
+        actorId: userId,
+        reason: accepted ? 'offer_accepted' : 'offer_declined',
+      });
+    } else if (accepted && offer.application.status !== to) {
+      throw conflict('Your application for this job is closed, so the offer cannot be accepted. Write to the company.');
+    }
+  }
   await prisma.$transaction([
     prisma.internshipOffer.update({
       where: { id },

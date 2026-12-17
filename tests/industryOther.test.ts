@@ -65,7 +65,7 @@ describe('an industry that is not on the list', () => {
   it('lets a company register with what it typed', async () => {
     await systemRole('company.owner');
     const { company } = await registerCompany({
-      company: { name: 'Demo Harvesters', industryOther: 'Agricultural machinery' } as never,
+      company: { name: 'Demo Harvesters', industryOther: 'Agricultural machinery', businessType: 'government', sizeBand: 'SMALL', foundedYear: 2019, address: 'Demo Road, Demo City' } as never,
       contact: { fullName: 'Demo HR', email: 'hr@demo-harvesters.example', password: 'Test@Apli2026!' },
     });
 

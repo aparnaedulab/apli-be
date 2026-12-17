@@ -1,6 +1,8 @@
+import { roleCategoryOf } from '../jobs/roleCategory.js';
 import { Router } from 'express';
 import { ApplicationStatus, Prisma } from '@prisma/client';
 import { prisma } from '../../lib/prisma.js';
+import { membersWith } from '../company/memberAccess.js';
 import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js';
 import { asyncHandler } from '../../middleware/errorHandler.js';
 import { requireCandidateId, requireRole } from '../../middleware/auth.js';
@@ -12,6 +14,7 @@ import {
 } from '../jobs/visibility.js';
 import { transition } from '../applications/state.js';
 import { eligibilityOf } from '../jobs/job.service.js';
+import { noteOpened } from '../jobs/jobBoard.js';
 import { labelsFor } from '../jobs/job.options.js';
 import { tenantHasModule } from '../tenants/tenant.context.js';
 import { estimateInHand } from '../trust/inHand.js';
@@ -68,6 +71,9 @@ const jobCard = {
   title: true,
   jobType: true,
   workMode: true,
+  roleCategory: true,
+  minExperienceYears: true,
+  maxExperienceYears: true,
   location: true,
   openings: true,
   payPeriod: true,
@@ -238,6 +244,9 @@ studentJobsRouter.get(
         companyName: j.company.name,
         company: j.company,
         jobType: j.jobType,
+        roleCategory: roleCategoryOf(j),
+        minExperienceYears: j.minExperienceYears,
+        maxExperienceYears: j.maxExperienceYears,
         // An internship's pay is a monthly stipend, and its length; a role may
         // also say what it converts to.
         stipend: j.stipendPerMonth,
@@ -303,6 +312,8 @@ studentJobsRouter.get(
       },
     });
     if (!job) throw notFound('This role is not available to you.');
+    // Counted for the company; never worth failing the page over.
+    await noteOpened(job.id, candidateId).catch((e) => console.error('Could not count a job being opened:', e));
 
     const application = await prisma.application.findUnique({
       where: { candidateId_jobId: { candidateId, jobId: job.id } },
@@ -538,7 +549,7 @@ studentJobsRouter.post(
       prisma.job.findUnique({ where: { id: job.id }, select: { title: true, companyId: true } }),
     ]);
     if (role) {
-      const team = await prisma.companyMember.findMany({ where: { companyId: role.companyId }, select: { userId: true } });
+      const team = (await membersWith(role.companyId, ['jobs'])).map((userId) => ({ userId }));
       if (team.length) {
         await prisma.notification.createMany({
           data: team.map((m) => ({
@@ -662,6 +673,11 @@ studentJobsRouter.post(
       to: decision === 'ACCEPT' ? ApplicationStatus.ACCEPTED : ApplicationStatus.DECLINED,
       actorId: req.session.userId!,
       reason: decision === 'ACCEPT' ? 'offer_accepted' : 'offer_declined',
+    });
+    // The company's offer letter says the same thing.
+    await prisma.internshipOffer.updateMany({
+      where: { applicationId: application.id, status: 'SENT' },
+      data: { status: decision === 'ACCEPT' ? 'ACCEPTED' : 'DECLINED', respondedAt: new Date() },
     });
 
     res.json(result);

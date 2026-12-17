@@ -74,6 +74,29 @@ export const resumeBuildSchema = z.object({
   showMarks: z.boolean().optional(),
   /** How it is laid out. See RESUME_LAYOUTS for what each one is for. */
   layout: z.enum(RESUME_LAYOUTS).optional(),
+  /**
+   * The line under the name, for this version only - "Data analyst",
+   * "Marketing intern" - so one profile can make a resume for each role.
+   * Blank keeps the profile's headline.
+   */
+  headline: z.string().trim().max(160).optional().or(z.literal('')),
+  /**
+   * Line-by-line wording for an experience or project, for this version only.
+   * The profile keeps its own wording; a title or lines given here replace it
+   * on the page. Keyed by the entry's id.
+   */
+  edits: z
+    .record(
+      z.string().max(40),
+      z.object({
+        title: z.string().trim().max(200).optional().or(z.literal('')),
+        lines: z.array(z.string().trim().max(300)).max(8).optional(),
+      }),
+    )
+    .refine((r) => Object.keys(r).length <= 60, 'Too many entries.')
+    .optional(),
+  /** The skills to show and their order, for this version. Left out, the profile's skills. */
+  skills: z.array(z.string().trim().min(1).max(60)).max(40).optional(),
 });
 
 export type ResumeBuild = z.infer<typeof resumeBuildSchema>;
@@ -181,15 +204,27 @@ export function renderResume(profile: LoadedProfile, build: ResumeBuild): Promis
     profile.twelfthPct !== null ? `12th ${Number(profile.twelfthPct)}%` : null,
     profile.diplomaPct !== null ? `Diploma ${Number(profile.diplomaPct)}%` : null,
   ].filter(Boolean) as string[];
-  const skillNames = profile.skills.map((s) => s.skill.name).filter((n) => !hidden.has(n));
+  const edits = build.edits ?? {};
+  // This version's own skills, in its own order - only ones the profile actually lists.
+  const own = new Map(profile.skills.map((s) => [s.skill.name.toLowerCase(), s.skill.name]));
+  const skillNames = (build.skills?.length
+    ? build.skills.map((n) => own.get(n.toLowerCase())).filter((n): n is string => Boolean(n))
+    : profile.skills.map((s) => s.skill.name)
+  ).filter((n) => !hidden.has(n));
+  const headline = (build.headline || profile.headline || '').trim();
+  /** An entry's own wording, or this version's, as bullet points. */
+  const wording = (id: string, description: string | null) => {
+    const lines = (edits[id]?.lines ?? []).map((l) => l.trim()).filter(Boolean);
+    return lines.length ? lines.map((l) => `•  ${l}`).join('\n') : description;
+  };
 
   /* --- who they are, which is never optional --- */
   doc.fillColor(INK).font('Helvetica-Bold').fontSize(m.name).text(profile.user.fullName, m.margin, m.margin, {
     width: full,
   });
-  if (profile.headline) {
+  if (headline) {
     doc.moveDown(0.15);
-    doc.fillColor(MUTED).font('Helvetica').fontSize(m.body).text(profile.headline, { width: full });
+    doc.fillColor(MUTED).font('Helvetica').fontSize(m.body).text(headline, { width: full });
   }
 
   if (layout !== 'sidebar') {
@@ -278,14 +313,15 @@ export function renderResume(profile: LoadedProfile, build: ResumeBuild): Promis
       for (const x of rows) {
         row(
           doc,
-          `${x.title}, ${x.organisation}`,
+          `${edits[x.id]?.title || x.title}, ${x.organisation}`,
           `${month(x.startDate)} – ${x.isCurrent || !x.endDate ? 'Present' : month(x.endDate)}`,
           m,
           mainX,
           mainW,
         );
         if (x.location) detail(doc, x.location, m, mainX, mainW);
-        if (x.description) body(x.description, m.small);
+        const said = wording(x.id, x.description);
+        if (said) body(said, m.small);
         doc.moveDown(0.3);
       }
     }
@@ -296,8 +332,9 @@ export function renderResume(profile: LoadedProfile, build: ResumeBuild): Promis
       heading(doc, 'Projects', m, mainX, mainW);
       for (const p of rows) {
         const when = p.startDate ? `${year(p.startDate)}${p.endDate ? `–${year(p.endDate)}` : ''}` : '';
-        row(doc, p.title, when, m, mainX, mainW);
-        if (p.description) body(p.description, m.small);
+        row(doc, edits[p.id]?.title || p.title, when, m, mainX, mainW);
+        const said = wording(p.id, p.description);
+        if (said) body(said, m.small);
 
         // The link is the point of listing a project: it is the only claim on
         // here a reader can check for themselves.

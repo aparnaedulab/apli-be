@@ -4,6 +4,7 @@ import { prisma } from '../../lib/prisma.js';
 import { badRequest, conflict, notFound } from '../../lib/errors.js';
 import { hashPassword, SCOPE_INCLUDE } from '../auth/auth.service.js';
 import { env } from '../../config/env.js';
+import type { Access } from '../company/memberAccess.js';
 
 const INVITE_TTL_DAYS = 7;
 
@@ -48,6 +49,8 @@ export interface CreateInviteInput {
   invitedPhone?: string;
   campusRole?: CampusRole;
   companyRole?: CompanyRole;
+  /** For a company invitation: what the person may use once they join. */
+  companyAccess?: Access;
   /** Set when the account already exists and this invite only activates it. */
   userId?: string;
   sentById: string;
@@ -93,6 +96,7 @@ export async function createInvite(
       roleId: input.roleId ?? null,
       campusRole: input.campusRole ?? null,
       companyRole: input.companyRole ?? null,
+      ...(input.companyAccess ? { companyAccess: input.companyAccess } : {}),
       userId: input.userId ?? null,
       sentById: input.sentById,
       expiresAt,
@@ -232,6 +236,7 @@ export async function acceptInvite(token: string, input: AcceptInviteInput) {
           userId: user.id,
           companyId: invite.companyId,
           roleId: invite.roleId!,
+          ...(invite.companyAccess ? { access: invite.companyAccess } : {}),
         },
       });
     }

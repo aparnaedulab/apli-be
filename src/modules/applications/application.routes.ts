@@ -351,6 +351,10 @@ applicationRouter.post(
     const app = await ownedApplication(companyId, req.params.id!);
     const body = feedbackSchema.parse(req.body);
 
+    // Straight from new: opened and picked in one act, so the student hears the good news once.
+    if (app.status === S.APPLIED) {
+      await transition({ applicationId: app.id, to: S.UNDER_REVIEW, actorId: req.session.userId!, quiet: true });
+    }
     res.json(
       await transition({
         applicationId: app.id,

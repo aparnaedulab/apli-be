@@ -10,7 +10,7 @@ import { asWorkbook, workbookUpload } from '../../lib/upload.js';
 import { can, hasPermission } from './can.js';
 import { inTenant, isPlatform, requireTenantId } from '../tenants/tenant.context.js';
 import type { Request } from 'express';
-import type { Prisma } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import { createInvite, inviteLinkFor } from '../invites/invite.service.js';
 import { PLATFORM_PORTAL, portalFor, sendInviteEmail } from '../invites/invite.mail.js';
 import { mailIsConfigured, mailFrom } from '../../lib/mailer.js';
@@ -517,7 +517,8 @@ accessRouter.patch(
       }
       const member = await prisma.companyMember.findUnique({ where: { id } });
       if (!member) throw notFound('No such account.');
-      await prisma.companyMember.update({ where: { id }, data: { roleId: role.id } });
+      // A role given here replaces whatever the company had picked for them.
+      await prisma.companyMember.update({ where: { id }, data: { roleId: role.id, access: Prisma.DbNull } });
     }
 
     res.json({ ok: true });

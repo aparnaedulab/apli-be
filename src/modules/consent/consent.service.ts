@@ -17,6 +17,9 @@ export interface ConsentPurpose {
   neededToApply: boolean;
 }
 
+/** Practice is the student's own; the college sees it by name only with this. */
+export const READINESS_PURPOSE = 'share_readiness_with_college';
+
 export const CONSENT_PURPOSES: ConsentPurpose[] = [
   {
     key: 'share_profile_with_recruiters',
@@ -40,6 +43,13 @@ export const CONSENT_PURPOSES: ConsentPurpose[] = [
     key: 'showcase_to_recruiters',
     title: 'Let verified recruiters find my profile',
     explain: 'Recruiters on the platform may see your profile and invite you to apply, even for roles you have not seen.',
+    neededToApply: false,
+  },
+  {
+    key: READINESS_PURPOSE,
+    title: 'Let my college see my readiness scores',
+    explain:
+      'Your placement cell sees your name with your readiness for a drive - the scores from your mock tests and practice, the areas not measured yet and the skills a role asks for that you have not listed - so it can coach you and put you forward. Without this they see only counts, never your name.',
     neededToApply: false,
   },
   {
@@ -163,4 +173,17 @@ export async function collegeConsentCounts(collegeId: string) {
       neverAnswered: ids.length - seen.size,
     };
   });
+}
+
+/** Of these students, the ones whose latest answer for a purpose is yes. */
+export async function grantedAmong(candidateIds: string[], purpose: string): Promise<Set<string>> {
+  if (candidateIds.length === 0) return new Set();
+  const rows = await prisma.consentRecord.findMany({
+    where: { candidateId: { in: candidateIds }, purpose },
+    orderBy: { createdAt: 'desc' },
+    select: { candidateId: true, granted: true },
+  });
+  const latest = new Map<string, boolean>();
+  for (const r of rows) if (!latest.has(r.candidateId)) latest.set(r.candidateId, r.granted);
+  return new Set([...latest].filter(([, g]) => g).map(([id]) => id));
 }

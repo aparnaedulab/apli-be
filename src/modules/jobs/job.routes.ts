@@ -1,3 +1,5 @@
+import { ROLE_CATEGORY_KEYS, roleCategoryOf } from './roleCategory.js';
+import { isUniversityUnit, UNIT_SELECT } from '../../lib/universityUnit.js';
 import { Router } from 'express';
 import { z } from 'zod';
 import { JobOptionKind, JobStatus } from '@prisma/client';
@@ -18,6 +20,7 @@ import {
 import { can } from '../roles/can.js';
 import { addOption, assertKnown, optionsFor, traitsOf } from './job.options.js';
 import { embedUrlFrom, mapsLinkFrom } from './maps.js';
+import { boardOf, copyJob, extendDeadline, pulseOf } from './jobBoard.js';
 import { reachOf } from './reach.js';
 import {
   ACCOMMODATIONS,
@@ -48,6 +51,9 @@ export const jobSchema = z.object({
   responsibilities: optional(4000),
   jobType: z.string().trim().min(1).max(60).default('FULL_TIME'),
   workMode: optional(60),
+  roleCategory: z.enum(ROLE_CATEGORY_KEYS).optional().or(z.literal('')),
+  minExperienceYears: z.coerce.number().int().min(0).max(30).default(0),
+  maxExperienceYears: z.coerce.number().int().min(0).max(40).optional().or(z.literal('')),
   location: optional(160),
   /* Where exactly, for a role with one office rather than only a city. */
   addressLine: optional(400),
@@ -189,6 +195,9 @@ export const toData = (d: z.infer<typeof jobSchema>) => {
     responsibilities: d.responsibilities || null,
     jobType: d.jobType,
     workMode: d.workMode || null,
+    roleCategory: d.roleCategory || null,
+    minExperienceYears: d.minExperienceYears,
+    maxExperienceYears: d.maxExperienceYears === '' || d.maxExperienceYears === undefined ? null : Math.max(d.maxExperienceYears, d.minExperienceYears),
     location: d.location || null,
     addressLine: d.addressLine || null,
     pincode: d.pincode || null,
@@ -426,13 +435,23 @@ jobRouter.get(
         postings: { select: { status: true } },
       },
     });
+    const board = await boardOf(jobs);
 
     res.json({
       jobs: jobs.map((j) => ({
+        ...board.get(j.id)!,
+        ctcMin: j.ctcMin,
+        ctcMax: j.ctcMax,
+        payPeriod: j.payPeriod,
+        stipendPerMonth: j.stipendPerMonth,
+        internshipMonths: j.internshipMonths,
         id: j.id,
         title: j.title,
         jobType: j.jobType,
         workMode: j.workMode,
+        roleCategory: roleCategoryOf(j),
+        minExperienceYears: j.minExperienceYears,
+        maxExperienceYears: j.maxExperienceYears,
         location: j.location,
         openings: j.openings,
         deadline: j.deadline,
@@ -553,6 +572,17 @@ jobRouter.get(
     await ownedJob(companyId, req.params.id!);
 
     res.json(await reachOf(req.params.id!));
+  }),
+);
+
+/** GET /api/company/jobs/:id/pulse - who could apply, who looked and who did. */
+jobRouter.get(
+  '/:id/pulse',
+  can('job:read'),
+  asyncHandler(async (req, res) => {
+    const companyId = requireCompanyId(req);
+    await ownedJob(companyId, req.params.id!);
+    res.json(await pulseOf(req.params.id!));
   }),
 );
 
@@ -729,7 +759,7 @@ jobRouter.get(
         where: { isOpen: true },
         orderBy: [{ year: 'desc' }, { name: 'asc' }],
         include: {
-          college: { select: { name: true, code: true, city: true, state: true, naacGrade: true, tenantId: true } },
+          college: { select: { name: true, code: true, city: true, state: true, naacGrade: true, tenantId: true, ...UNIT_SELECT } },
           batches: {
             select: {
               id: true,
@@ -763,7 +793,7 @@ jobRouter.get(
       prisma.college.findMany({
         where: { placements: { none: { isOpen: true } } },
         orderBy: { name: 'asc' },
-        select: { id: true, name: true, code: true, city: true, state: true },
+        select: { id: true, name: true, code: true, city: true, state: true, ...UNIT_SELECT },
       }),
     ]);
 
@@ -783,6 +813,8 @@ jobRouter.get(
         collegeCity: d.college.city,
         collegeState: d.college.state,
         naacGrade: d.college.naacGrade,
+        /** One of the university's own departments or sub-centres, not an affiliated college. */
+        universityUnit: isUniversityUnit(d.college),
         courses: [...new Set(d.batches.map((b) => b.course))],
         studentCount: d.batches.reduce((n, b) => n + b._count.memberships, 0),
         status: chosenBy.get(d.id)?.status ?? null,
@@ -805,6 +837,7 @@ jobRouter.get(
         name: c.name,
         code: c.code,
         where: [c.city, c.state].filter(Boolean).join(', '),
+        universityUnit: isUniversityUnit(c),
       })),
     });
   }),
@@ -936,6 +969,29 @@ jobRouter.post(
       data: { status: JobStatus.CLOSED },
     });
     res.json({ job: closed });
+  }),
+);
+
+/** PUT /api/company/jobs/:id/deadline — a published job stays open longer, never shorter */
+jobRouter.put(
+  '/:id/deadline',
+  can('job:publish'),
+  asyncHandler(async (req, res) => {
+    const job = await ownedJob(requireCompanyId(req), req.params.id!);
+    const { deadline } = z.object({ deadline: z.coerce.date() }).parse(req.body);
+    const updated = await extendDeadline(job, deadline);
+    res.json({ deadline: updated.deadline });
+  }),
+);
+
+/** POST /api/company/jobs/:id/copy — a new draft that says what this one says */
+jobRouter.post(
+  '/:id/copy',
+  can('job:write'),
+  asyncHandler(async (req, res) => {
+    const job = await ownedJob(requireCompanyId(req), req.params.id!);
+    const made = await copyJob(job, req.session.userId!);
+    res.status(201).json({ job: { id: made.id } });
   }),
 );
 

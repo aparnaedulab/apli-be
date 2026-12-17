@@ -67,8 +67,8 @@ const photoSchema = z
  * well-formed number that belongs to somebody else is what the human review
  * is for, and pretending otherwise would give the operator false confidence.
  */
-const GSTIN = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][0-9A-Z]Z[0-9A-Z]$/;
-const CIN = /^[LUu][0-9]{5}[A-Z]{2}[0-9]{4}[A-Z]{3}[0-9]{6}$/;
+export const GSTIN = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][0-9A-Z]Z[0-9A-Z]$/;
+export const CIN = /^[LUu][0-9]{5}[A-Z]{2}[0-9]{4}[A-Z]{3}[0-9]{6}$/;
 
 export const companyProfileSchema = z.object({
   // The only required field, and it is the one students see.
@@ -153,19 +153,28 @@ export type CompanyProfileInput = z.infer<typeof companyProfileSchema>;
 export const companyRegistrationSchema = companyProfileSchema
   .extend({
     legalName: z.string().trim().min(2, 'Enter the registered name.').max(200),
-    sizeBand: z.nativeEnum(CompanySize, { errorMap: () => ({ message: 'Choose a size.' }) }),
+    // Whether size, year, address and industry must be answered is the super
+    // admin's choice (the sign-up form, in registration rules); see
+    // signupForm.ts. Given, they are still checked here.
+    sizeBand: z.nativeEnum(CompanySize, { errorMap: () => ({ message: 'Choose a size.' }) }).optional().or(z.literal('')),
     foundedYear: z.coerce
       .number({ invalid_type_error: 'Enter the founding year.' })
       .int()
       .min(1800, 'That founding year looks wrong.')
-      .max(new Date().getFullYear(), 'That founding year is in the future.'),
-    gstin: z.string().trim().toUpperCase().regex(GSTIN, 'That does not look like a GSTIN.'),
-    cin: z.string().trim().toUpperCase().regex(CIN, 'That does not look like a CIN.'),
-    address: z.string().trim().min(5, 'Enter the head office address.').max(400),
-  })
-  .refine((d) => Boolean(d.industryId || d.industryOther), {
-    message: 'Choose an industry, or tell us yours.',
-    path: ['industryId'],
+      .max(new Date().getFullYear(), 'That founding year is in the future.')
+      .optional(),
+    // Which of these are needed, and how they are checked, depends on the kind
+    // of business and on the super admin's registration rules; see
+    // registrationRules.ts. Here they are only text of a sane length.
+    businessType: z.string().trim().min(1, 'Choose what kind of business you are.').max(40),
+    gstin: z.string().trim().max(80).optional().or(z.literal('')),
+    cin: z.string().trim().max(80).optional().or(z.literal('')),
+    llpin: z.string().trim().max(80).optional().or(z.literal('')),
+    pan: z.string().trim().max(80).optional().or(z.literal('')),
+    udyam: z.string().trim().max(80).optional().or(z.literal('')),
+    registrationNo: z.string().trim().max(80).optional().or(z.literal('')),
+    foreignRegNo: z.string().trim().max(80).optional().or(z.literal('')),
+    address: z.string().trim().min(5, 'Enter the head office address.').max(400).optional().or(z.literal('')),
   });
 
 const nil = (v: string | undefined) => (v ? v : null);
@@ -229,5 +238,14 @@ export const COMPANY_PUBLIC_SELECT = {
   reviewedAt: true,
   rejectionReason: true,
   createdAt: true,
+  whyJoin: true,
+  howWeHire: true,
+  registrationChange: true,
+  businessType: true,
+  llpin: true,
+  pan: true,
+  udyam: true,
+  registrationNo: true,
+  foreignRegNo: true,
   industry: { select: { id: true, name: true } },
 } as const;

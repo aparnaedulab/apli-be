@@ -17,7 +17,8 @@ export const ALLOWED: Record<S, ReadonlySet<S>> = {
   [S.SHORTLISTED]: new Set([S.IN_ROUND, S.WAITLISTED, S.REJECTED, S.WITHDRAWN]),
   [S.IN_ROUND]: new Set([S.IN_ROUND, S.WAITLISTED, S.OFFERED, S.REJECTED, S.WITHDRAWN]),
   [S.WAITLISTED]: new Set([S.SHORTLISTED, S.IN_ROUND, S.REJECTED, S.WITHDRAWN]),
-  [S.OFFERED]: new Set([S.ACCEPTED, S.DECLINED, S.REJECTED, S.WITHDRAWN]),
+  // Back to the rounds only when the company takes its offer back.
+  [S.OFFERED]: new Set([S.IN_ROUND, S.ACCEPTED, S.DECLINED, S.REJECTED, S.WITHDRAWN]),
   [S.ACCEPTED]: new Set([S.HIRED, S.WITHDRAWN]),
 
   // Terminal. Nothing leaves these.
@@ -93,6 +94,8 @@ interface TransitionInput {
   actorId: string | null;
   note?: string;
   reason?: string;
+  /** Something else already tells the student: an offer with its own notice. */
+  quiet?: boolean;
 }
 
 type Tx = Prisma.TransactionClient;
@@ -105,7 +108,7 @@ type Tx = Prisma.TransactionClient;
  * offer with the student's other applications still open.
  */
 export async function transition(input: TransitionInput) {
-  const { applicationId, to, actorId, note, reason } = input;
+  const { applicationId, to, actorId, note, reason, quiet } = input;
 
   return prisma.$transaction(async (tx) => {
     const application = await tx.application.findUniqueOrThrow({
@@ -148,7 +151,7 @@ export async function transition(input: TransitionInput) {
       });
     }
 
-    await notify(tx, {
+    if (!quiet) await notify(tx, {
       userId: application.candidate.userId,
       to,
       jobTitle: application.job.title,
@@ -158,6 +161,22 @@ export async function transition(input: TransitionInput) {
 
     return { application: updated, cascaded };
   });
+}
+
+/** The steps from applying to an offer. */
+const TO_OFFER: readonly S[] = [S.APPLIED, S.UNDER_REVIEW, S.SHORTLISTED, S.IN_ROUND, S.OFFERED];
+
+/** Whether an application can still end in an offer, or already has one. */
+export const canReachOffer = (from: S) => from === S.WAITLISTED || TO_OFFER.includes(from);
+
+/**
+ * Takes an application to "offered" through every step on the way, so its
+ * history reads the same as one that was moved by hand. Says nothing to the
+ * student: the offer itself does.
+ */
+export async function advanceToOffer(applicationId: string, from: S, actorId: string) {
+  const at = from === S.WAITLISTED ? 1 : TO_OFFER.indexOf(from);
+  for (const to of TO_OFFER.slice(at + 1)) await transition({ applicationId, to, actorId, quiet: true });
 }
 
 /**

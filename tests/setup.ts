@@ -5,6 +5,14 @@ import { testDatabaseUrl } from './testDb.js';
 const url = testDatabaseUrl();
 process.env.DATABASE_URL = url;
 
+// No test may reach a real mail service, whatever this machine's .env holds.
+// Cleared on the parsed settings, because reading .env again fills blanks in.
+// Imported here, after DATABASE_URL points at the test database.
+const { env } = await import('../src/config/env.js');
+Object.assign(env, { SMTP_URL: undefined, SMTP_HOST: undefined, EMAIL_SNS_URL: undefined, EMAIL_SNS_TOKEN: undefined });
+// Nor a real AI model: AI paths are tested with stub reviewers.
+Object.assign(env, { EDULAB_API_KEY: undefined, ANTHROPIC_API_KEY: undefined });
+
 export const db = new PrismaClient({ datasources: { db: { url } } });
 
 /**

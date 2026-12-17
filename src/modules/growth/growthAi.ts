@@ -1,13 +1,11 @@
-import Anthropic from '@anthropic-ai/sdk';
-import { zodOutputFormat } from '@anthropic-ai/sdk/helpers/zod';
 import * as z from 'zod/v4';
-import { env } from '../../config/env.js';
+import { askJson } from '../../lib/ai.js';
 import { OFF_LIMITS, wordsOf } from '../mockInterview/feedback.js';
 import { builtinTurn, gdFeedback, personaByKey, type GdFeedback, type GdTopic, type PersonaKey, type Turn } from './gd.js';
 import { emailFeedback, type EmailFeedback, type EmailScenario } from './email.js';
 
 /**
- * Claude, where a key is configured, for the three places it adds something
+ * The configured model (Edulab or Claude), where one is set up, for the three places it adds something
  * the rules cannot: playing the GD participants so they actually respond to
  * what the student said, reviewing a whole discussion, and polishing an email
  * draft. Each caller is swappable so tests never touch the network, and every
@@ -16,12 +14,7 @@ import { emailFeedback, type EmailFeedback, type EmailScenario } from './email.j
  * grammar. Nothing identifying is sent: the student appears only as "you".
  */
 
-let client: Anthropic | null = null;
-const anthropic = () => (client ??= new Anthropic({ apiKey: env.ANTHROPIC_API_KEY }));
-
-export function aiEnabled(): boolean {
-  return Boolean(env.ANTHROPIC_API_KEY);
-}
+export { aiEnabled } from '../../lib/ai.js';
 
 const speakerName = (s: string) => (s === 'you' ? 'Student' : s === 'moderator' ? 'Moderator' : (personaByKey(s)?.name ?? s));
 const transcriptText = (t: Turn[]) => t.map((x) => `${speakerName(x.speaker)}: ${x.text}`).join('\n');
@@ -39,21 +32,17 @@ export interface TurnInput {
 }
 export type TurnWriter = (input: TurnInput) => Promise<unknown>;
 
-export const claudeTurnWriter: TurnWriter = async ({ topic, persona, transcript }) => {
+export const aiTurnWriter: TurnWriter = async ({ topic, persona, transcript }) => {
   const p = personaByKey(persona)!;
-  const response = await anthropic().messages.parse({
-    model: env.MOCK_INTERVIEW_MODEL,
-    max_tokens: 16000,
-    system: `You play ${p.name}, one participant in a practice group discussion for a campus placement in India. ${p.brief}
+  return askJson(
+    `You play ${p.name}, one participant in a practice group discussion for a campus placement in India. ${p.brief}
 Write ${p.name}'s next contribution only: 20-70 words, spoken register, in character. React to the last speaker when natural. Stay on the topic unless your character drifts. Never invent statistics or name real people. Never comment on anyone's accent, grammar or English.`,
-    output_config: { effort: 'low', format: zodOutputFormat(TurnShape) },
-    messages: [{ role: 'user', content: `Topic: ${topic.title}\n\nDiscussion so far:\n${transcriptText(transcript)}` }],
-  });
-  if (response.stop_reason === 'refusal') throw new Error('refused');
-  return response.parsed_output;
+    `Topic: ${topic.title}\n\nDiscussion so far:\n${transcriptText(transcript)}`,
+    TurnShape,
+  );
 };
 
-/** A participant's next line: from Claude when it behaves, from the bank otherwise. */
+/** A participant's next line: from the model when it behaves, from the bank otherwise. */
 export async function personaTurn(
   input: TurnInput & { seed: string },
   writer: TurnWriter | null,
@@ -83,17 +72,13 @@ const ReviewShape = z.object({
 
 export type GdReviewer = (input: { topic: GdTopic; transcript: Turn[] }) => Promise<unknown>;
 
-export const claudeGdReviewer: GdReviewer = async ({ topic, transcript }) => {
-  const response = await anthropic().messages.parse({
-    model: env.MOCK_INTERVIEW_MODEL,
-    max_tokens: 16000,
-    system: `You review how a college student took part in a practice group discussion for campus placements in India. The other participants are simulated. Judge only the Student's participation: when they came in, how often and how long they spoke, whether they built on others' points, brought the group back on topic, used examples, and summarised at the end; and whether they dominated or balanced.
+export const aiGdReviewer: GdReviewer = async ({ topic, transcript }) => {
+  return askJson(
+    `You review how a college student took part in a practice group discussion for campus placements in India. The other participants are simulated. Judge only the Student's participation: when they came in, how often and how long they spoke, whether they built on others' points, brought the group back on topic, used examples, and summarised at the end; and whether they dominated or balanced.
 Rules: never comment on accent, pronunciation, grammar or English. Lead with specific strengths quoting the Student. At most two improvements, each one concrete action. Warm and direct, like a helpful senior. score is 0-100 for GD participation.`,
-    output_config: { effort: 'low', format: zodOutputFormat(ReviewShape) },
-    messages: [{ role: 'user', content: `Topic: ${topic.title}\n\n${transcriptText(transcript)}` }],
-  });
-  if (response.stop_reason === 'refusal') throw new Error('refused');
-  return response.parsed_output;
+    `Topic: ${topic.title}\n\n${transcriptText(transcript)}`,
+    ReviewShape,
+  );
 };
 
 /** Feedback on a discussion. The measured numbers always come from the rules. */
@@ -123,19 +108,15 @@ const PolishShape = z.object({
 
 export type EmailPolisher = (input: { scenario: EmailScenario; subject: string; body: string }) => Promise<unknown>;
 
-export const claudeEmailPolisher: EmailPolisher = async ({ scenario, subject, body }) => {
-  const response = await anthropic().messages.parse({
-    model: env.MOCK_INTERVIEW_MODEL,
-    max_tokens: 16000,
-    system: `You help a college student in India polish a short professional email during campus placements. Rewrite their draft into a clear, courteous version: subject line, greeting, the ask in the first lines, 50-150 words, sign-off with their name. Keep their facts and voice; do not add facts. Where a detail is missing, use a [placeholder] in square brackets. notes: up to three short points on what changed and why, about structure and tone only. Never mention accent, grammar or "English".`,
-    output_config: { effort: 'low', format: zodOutputFormat(PolishShape) },
-    messages: [{ role: 'user', content: `Situation: ${scenario.brief}\n\nSubject: ${subject}\n\n${body}` }],
-  });
-  if (response.stop_reason === 'refusal') throw new Error('refused');
-  return response.parsed_output;
+export const aiEmailPolisher: EmailPolisher = async ({ scenario, subject, body }) => {
+  return askJson(
+    `You help a college student in India polish a short professional email during campus placements. Rewrite their draft into a clear, courteous version: subject line, greeting, the ask in the first lines, 50-150 words, sign-off with their name. Keep their facts and voice; do not add facts. Where a detail is missing, use a [placeholder] in square brackets. notes: up to three short points on what changed and why, about structure and tone only. Never mention accent, grammar or "English".`,
+    `Situation: ${scenario.brief}\n\nSubject: ${subject}\n\n${body}`,
+    PolishShape,
+  );
 };
 
-/** Checks always from the rules; the improved version from Claude when it behaves, the template otherwise. */
+/** Checks always from the rules; the improved version from the model when it behaves, the template otherwise. */
 export async function emailFeedbackFor(
   scenario: EmailScenario,
   subject: string,

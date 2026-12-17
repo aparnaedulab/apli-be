@@ -80,6 +80,19 @@ export const PERMISSIONS = {
   /** Data leaving the platform is its own decision. */
   'report:export': 'Download rosters and reports',
 
+  /* --- internships -------------------------------------------------------- */
+  /** Only ever the internships the college assigned to this person. */
+  'internship:mentor': 'Mentor the students assigned to them: review their weeks, milestones and evaluations',
+
+  /* --- grievances --------------------------------------------------------- */
+  /** At a college: its own students' and companies' grievances. At the university: what was escalated. */
+  'grievance:handle': 'Answer, resolve and escalate grievances',
+
+  /* --- practice tests ----------------------------------------------------- */
+  'mocktest:write': 'Write mock tests and learning courses',
+  /** Outward-facing: the moment a test reaches students. */
+  'mocktest:publish': 'Publish tests and courses to students',
+
   /* --- people ------------------------------------------------------------- */
   'team:manage': 'Invite and remove colleagues',
   'login:manage': 'Create logins anywhere on the platform',
@@ -121,6 +134,8 @@ const CAMPUS: Permission[] = [
   'report:export',
   'feed:moderate',
   'team:manage',
+  'internship:mentor',
+  'grievance:handle',
 ];
 
 const COMPANY: Permission[] = [
@@ -165,6 +180,12 @@ const ADMIN: Permission[] = [
   'account:suspend',
   'settings:write',
   'audit:read',
+  // Mock tests and courses: the platform's library, or one institution's.
+  // Only admins write them.
+  'mocktest:write',
+  'mocktest:publish',
+  // Grievances escalated to the university.
+  'grievance:handle',
 ];
 
 export const SCOPE_PERMISSIONS: Record<'CAMPUS' | 'COMPANY' | 'ADMIN', Permission[]> = {
@@ -274,6 +295,14 @@ export const SYSTEM_ROLES: SystemRole[] = [
     permissions: ['batch:read', 'student:read', 'student:write'],
   },
   {
+    key: 'campus.mentor',
+    name: 'Faculty mentor',
+    description:
+      'A teacher who mentors students on internships. Sees only the students assigned to them: reviews their weekly logs and milestones, and evaluates them during the internship.',
+    scope: 'CAMPUS',
+    permissions: ['internship:mentor'],
+  },
+  {
     key: 'campus.viewer',
     name: 'Viewer',
     description: 'Reads everything at their college and changes nothing. For a head of department or principal.',
@@ -345,10 +374,24 @@ export const SYSTEM_ROLES: SystemRole[] = [
     permissions: ADMIN,
   },
   {
+    /*
+     * A subject expert writing tests for the platform's library. Belongs to
+     * no institution and is not on the platform team: the only screen it
+     * opens is Tests, and what it writes reaches students when somebody who
+     * can publish says so.
+     */
+    key: 'admin.content',
+    name: 'Content author',
+    description:
+      'Writes mock tests and learning courses for the platform library. Cannot publish them, and sees nothing else on the platform.',
+    scope: 'ADMIN',
+    permissions: ['mocktest:write'],
+  },
+  {
     key: 'admin.university',
     name: 'University admin',
     description:
-      'Runs the portal day to day: colleges, companies, rosters and reports. Cannot change roles or settings, or deactivate accounts.',
+      'Runs the portal day to day: colleges, companies, rosters, reports, and the institution’s own mock tests and courses. Cannot change roles or settings, or deactivate accounts.',
     scope: 'ADMIN',
     permissions: [
       'college:read',
@@ -369,6 +412,9 @@ export const SYSTEM_ROLES: SystemRole[] = [
       'report:export',
       'login:manage',
       'audit:read',
+      'mocktest:write',
+      'mocktest:publish',
+      'grievance:handle',
     ],
   },
   {

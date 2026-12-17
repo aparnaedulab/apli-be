@@ -19,8 +19,11 @@ beforeEach(async () => {
   await systemRole('company.owner');
 });
 
+/** A fresh, well-formed CIN, so two registrations never clash by accident. */
+const freshCin = () => `U72900MH2019PTC${String(Math.floor(Math.random() * 1e6)).padStart(6, '0')}`;
+
 const registration = (over: Record<string, unknown> = {}) => ({
-  company: { name: `Trellix ${Math.random()}`, city: 'Pune', ...(over.company as object) },
+  company: { name: `Trellix ${Math.random()}`, city: 'Pune', businessType: 'pvt_ltd', cin: freshCin(), industryOther: 'Demo services', sizeBand: 'SMALL' as const, foundedYear: 2019, address: 'Demo Road, Demo City', ...(over.company as object) },
   contact: {
     fullName: 'Rhea Kapoor',
     email: `rhea-${Math.random()}@trellix.example`,
@@ -84,6 +87,39 @@ describe('a company registering itself', () => {
     await expect(
       registerCompany({ ...registration(), company: first.company }),
     ).rejects.toThrow(/already registered/i);
+  });
+
+  it('refuses a GSTIN or CIN another company already registered, without saying whose', async () => {
+    await registerCompany(registration({ company: { gstin: '27AAPFU0939F1ZV', cin: 'U72900MH2019PTC123456' } }));
+    // The PAN inside the GSTIN is checked too; this one is a different business.
+
+    const gst = registerCompany(registration({ company: { gstin: '27AAPFU0939F1ZV' } }));
+    await expect(gst).rejects.toThrow(/GSTIN is already registered/);
+    await expect(gst).rejects.toMatchObject({ status: 409, details: { fields: { gstin: expect.any(String) } } });
+    await expect(gst).rejects.not.toThrow(/Trellix/);
+
+    const cin = registerCompany(registration({ company: { cin: 'u72900mh2019ptc123456' } }));
+    await expect(cin).rejects.toMatchObject({ status: 409, details: { fields: { cin: expect.any(String) } } });
+    expect(await db.company.count()).toBe(1);
+  });
+
+  it('refuses a GSTIN whose check digit is wrong', async () => {
+    // One character off a valid number: exactly the typo the check digit is for.
+    await expect(registerCompany(registration({ company: { gstin: '27AAPFU0939F1ZW' } }))).rejects.toMatchObject({
+      status: 400,
+      details: { fields: { gstin: expect.any(String) } },
+    });
+    await expect(registerCompany(registration({ company: { gstin: '27AAPFU0939F1ZV' } }))).resolves.toBeTruthy();
+  });
+
+  it('refuses a personal mailbox in place of a work address', async () => {
+    for (const email of ['rhea.kapoor@gmail.com', 'Rhea@Yahoo.co.in', 'rhea@outlook.com', 'rhea@rediffmail.com']) {
+      await expect(registerCompany(registration({ contact: { email } }))).rejects.toMatchObject({
+        status: 400,
+        details: { fields: { email: expect.any(String) } },
+      });
+    }
+    expect(await db.company.count()).toBe(0);
   });
 
   it('refuses an email that already has an account', async () => {
@@ -159,7 +195,8 @@ describe('what registration insists on', () => {
     industryId: 'ind_1',
     sizeBand: 'SMALL',
     foundedYear: '2019',
-    gstin: '27AABCT1332L1ZT',
+    businessType: 'pvt_ltd',
+    gstin: '27AABCT1332L1ZE',
     cin: 'U72900PN2018PTC176543',
     address: 'Level 2, Demo Park, Baner',
   };
@@ -174,18 +211,17 @@ describe('what registration insists on', () => {
     expect(parsed.success).toBe(true);
   });
 
-  for (const field of ['legalName', 'sizeBand', 'foundedYear', 'gstin', 'cin', 'address'] as const) {
+  // Which numbers are needed depends on the kind of business, so the schema
+  // insists only on the kind; the rules decide the rest (tests below).
+  // Size, year, address and industry are asked or not as the super admin
+  // set the form (tests in signupForm.test.ts); these two are always needed.
+  for (const field of ['legalName', 'businessType'] as const) {
     it(`refuses a registration with no ${field}`, () => {
       const { [field]: _gone, ...rest } = full;
       const parsed = companyRegistrationSchema.safeParse(rest);
       expect(parsed.success).toBe(false);
     });
   }
-
-  it('refuses a registration with no industry at all', () => {
-    const { industryId: _gone, ...rest } = full;
-    expect(companyRegistrationSchema.safeParse(rest).success).toBe(false);
-  });
 
   it('still lets operations enter a company with just a name', () => {
     expect(companyProfileSchema.safeParse({ name: 'Known By Reputation' }).success).toBe(true);

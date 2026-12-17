@@ -32,6 +32,8 @@ declare module 'express-session' {
     tenantId?: string;
     /** True for the platform team - operations accounts with no tenant. */
     isPlatform?: boolean;
+    /** A content author: writes the platform's tests, and nothing else. */
+    isContentAuthor?: boolean;
   }
 }
 

@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { EnrolmentStatus, Prisma, SimulationStatus } from '@prisma/client';
+import { EnrolmentStatus, Prisma, SimulationStatus, WorkSimulationStatus } from '@prisma/client';
 import { prisma } from '../../lib/prisma.js';
 import { badRequest, conflict, notFound } from '../../lib/errors.js';
 
@@ -490,6 +490,12 @@ function roundSimulationId(config: unknown): string | null {
 export async function assertSimulationRound(companyId: string, config: unknown) {
   const simulationId = roundSimulationId(config);
   if (!simulationId) throw badRequest('Pick the work simulation this round uses.');
+  // The simulations companies write now; the older kind is checked below.
+  const live = await prisma.workSimulation.findFirst({ where: { id: simulationId, companyId }, select: { status: true } });
+  if (live) {
+    if (live.status === WorkSimulationStatus.LIVE) return;
+    throw badRequest('That simulation is not live yet, so students cannot open it. Pick a live one.');
+  }
   const sim = await prisma.simulation.findFirst({ where: { id: simulationId, companyId }, select: { status: true } });
   if (!sim) throw badRequest('That work simulation is not one of your company’s.');
   if (sim.status !== SimulationStatus.PUBLISHED) {

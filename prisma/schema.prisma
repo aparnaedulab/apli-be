@@ -99,6 +99,7 @@ enum CompanyStatus {
   PENDING // applied, cannot publish anything yet
   VERIFIED // may publish; colleges still approve each posting
   REJECTED // turned down, with a reason on the record
+  ON_HOLD // needs something from the company: it may sign in only to fix its sign-up and send it again
   SUSPENDED // was verified, stopped afterwards
 }
 
@@ -170,6 +171,15 @@ model User {
   authoredNotices Notice[]          @relation("NoticeAuthor")
   programAliases  ProgramAlias[]
   offersSent      InternshipOffer[] @relation("OfferSender")
+
+  baselineTestsWritten BaselineTest[] @relation("BaselineTestAuthor")
+  learnCoursesWritten  LearnCourse[]  @relation("LearnCourseAuthor")
+
+  mentoredInternships   Internship[]           @relation("InternshipFacultyMentor")
+  grievancesRaised      Grievance[]            @relation("GrievanceRaiser")
+  grievanceMessages     GrievanceMessage[]     @relation("GrievanceAuthor")
+  internshipEvaluations InternshipEvaluation[] @relation("InternshipEvaluator")
+  testSchedulesSet      TestSchedule[]         @relation("TestScheduleAuthor")
 
   @@index([role])
 }
@@ -292,9 +302,15 @@ model Tenant {
 
   /// Step keys the wizard has seen through, so it can resume where somebody
   /// left off and the tenant list can show how far along each one is.
-  completedSteps Json      @default("[]")
-  launchedAt     DateTime?
-  createdById    String?
+  /// Grievance turnaround, set by the institution's admins: days to first reply,
+  /// to resolve at the college and at the university, and before a resolved one closes.
+  grievanceRespondDays    Int       @default(2)
+  grievanceCollegeDays    Int       @default(7)
+  grievanceUniversityDays Int       @default(15)
+  grievanceAutoCloseDays  Int       @default(7)
+  completedSteps          Json      @default("[]")
+  launchedAt              DateTime?
+  createdById             String?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -310,6 +326,10 @@ model Tenant {
   helpQuestions      HelpQuestion[]
   interviewQuestions InterviewQuestion[]
   notices            Notice[]
+
+  baselineTests BaselineTest[]
+  learnCourses  LearnCourse[]
+  testSchedules TestSchedule[]
 
   @@index([status])
 }
@@ -506,6 +526,7 @@ model College {
   campusDrives   CampusDrive[]
   programs       CollegeProgram[]
   programAliases ProgramAlias[]
+  grievances     Grievance[]
 
   @@index([tenantId])
   @@index([city])
@@ -610,16 +631,27 @@ model Company {
 
   // Who they actually are. A placement cell has to answer "is this real?" before
   // it lets a recruiter near a batch, and these are the fields it answers with.
-  legalName     String?
+  legalName      String?
   /// What a company typed when its industry was not on the shared list. The
   /// list stays the platform's to edit, so this is a suggestion: operations
   /// either adds it or points the company at an industry already there.
-  industryOther String?
-  industryId    String?
-  sizeBand      CompanySize?
-  foundedYear   Int?
-  gstin         String? // 15 characters, the practical proof of an Indian entity
-  cin           String? // 21 characters, registered companies only
+  industryOther  String?
+  industryId     String?
+  sizeBand       CompanySize?
+  foundedYear    Int?
+  gstin          String? // 15 characters, the practical proof of an Indian entity
+  cin            String? // 21 characters, registered companies only
+  /// What kind of business this is (a key from the registration rules,
+  /// e.g. pvt_ltd, llp, partnership). Decides which numbers were asked for.
+  businessType   String?      @db.VarChar(40)
+  llpin          String?      @db.VarChar(10) // LLPs: 3 letters, a dash, 4 digits
+  pan            String?      @db.VarChar(10) // the business's own PAN, never a person's
+  udyam          String?      @db.VarChar(20) // MSME Udyam registration
+  registrationNo String?      @db.VarChar(80) // trusts and societies
+  foreignRegNo   String?      @db.VarChar(80) // companies registered outside India
+  /// Answers to sign-up questions the super admin added to the form
+  /// (Companies -> Registration), by the question key.
+  signupAnswers  Json?
 
   // Where to look them up.
   website     String?
@@ -632,8 +664,12 @@ model Company {
   about       String? @db.Text
 
   /// The company page (showcase.company): in the company's own words.
-  whyJoin   String? @db.Text
-  howWeHire String? @db.Text
+  /// A change to what Apli.ai verified (name, legal name, GSTIN, CIN), asked
+  /// for by the company and waiting for Apli.ai: { name?, legalName?, gstin?,
+  /// cin?, reason, requestedAt, requestedById }. Null when nothing is asked.
+  registrationChange Json?
+  whyJoin            String? @db.Text
+  howWeHire          String? @db.Text
 
   /// A banner across the top of their page.
   coverUrl String?
@@ -657,6 +693,10 @@ model Company {
   reviewedAt      DateTime?
   reviewedById    String?
   rejectionReason String?       @db.Text
+  /// Every review step, oldest first: [{ at, by, byName, kind: 'decision' | 'resubmitted',
+  /// status?, message? }]. Decisions and the company's own replies, so the
+  /// conversation about this sign-up is on one record.
+  reviewLog       Json?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -682,6 +722,11 @@ model Company {
 
   @@index([status])
   @@index([industryId])
+  @@index([gstin])
+  @@index([cin])
+  @@index([llpin])
+  @@index([pan])
+  @@index([udyam])
 }
 
 /// An update on a company's page: a hire, a product, a campus visit.
@@ -893,6 +938,9 @@ model CompanyMember {
   userId    String   @unique
   companyId String
   roleId    String
+  /// What this person may use, area by area, picked on the company's Team page.
+  /// Null means the role decides, which is how an Owner holds everything.
+  access    Json?
   createdAt DateTime @default(now())
 
   user    User         @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -1068,6 +1116,7 @@ model Candidate {
   internships          Internship[]
   readinessChecks      ReadinessCheck[]
   aptitudeAttempts     AptitudeAttempt[]
+  baselineAttempts     BaselineAttempt[]
   mockSessions         MockInterviewSession[]
   simulationEnrolments SimulationEnrolment[]
   workSimulationRuns   WorkSimulationRun[]
@@ -1089,9 +1138,13 @@ model Candidate {
   microApplications  MicroApplication[]
   alumniProfile      AlumniProfile?
   driveRegistrations CampusDriveRegistration[]
+  learnProgress      LearnProgress[]
+  testTraces         TestTrace[]
 
   @@index([collegeId])
   @@index([collegeProgramId])
+  jobOpens JobOpen[]
+  simulationOpens WorkSimulationOpen[]
 }
 
 /// Who put a row on a student's profile.
@@ -1262,12 +1315,13 @@ model Batch {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  college     College?          @relation(fields: [collegeId], references: [id], onDelete: Cascade)
-  tenant      Tenant            @relation(fields: [tenantId], references: [id], onDelete: Restrict)
-  memberships BatchMembership[]
-  placements  Placement[]       @relation("PlacementBatches")
-  invites     Invite[]
-  jobPostings JobPostingBatch[]
+  college       College?          @relation(fields: [collegeId], references: [id], onDelete: Cascade)
+  tenant        Tenant            @relation(fields: [tenantId], references: [id], onDelete: Restrict)
+  memberships   BatchMembership[]
+  placements    Placement[]       @relation("PlacementBatches")
+  invites       Invite[]
+  jobPostings   JobPostingBatch[]
+  testSchedules TestSchedule[]
 
   /// Unique on the name alone: the college names its own batches, and two
   /// groups it calls the same thing are the same group.
@@ -1349,6 +1403,12 @@ model Job {
   /// length and pre-placement offers are all decided by it, so a value the
   /// code has never heard of would silently lose those fields.
   workMode         String?
+
+  /// What kind of role it is, from the fixed list in jobs/roleCategory.ts. Null on older roles: read from the title.
+  roleCategory       String? @db.VarChar(40)
+  /// Years of experience asked for. 0 is a fresher role - nearly every campus role.
+  minExperienceYears Int     @default(0)
+  maxExperienceYears Int?
 
   /// The city, plainly. Typed rather than picked from a list: an address is
   /// one thing a person writes in one go, and making them assemble it from a
@@ -1577,8 +1637,10 @@ model Job {
   reports         JobReport[]
   campusDrives    CampusDriveJob[]
 
+  interviewProcesses InterviewProcess[]
   @@index([companyId])
   @@index([status, deadline])
+  opens JobOpen[]
 }
 
 /// The courses a job is open to. Empty means "any course".
@@ -1865,6 +1927,7 @@ model Application {
   events       StatusEvent[]
   assessments  AssessmentAssignment[]
 
+  offers InternshipOffer[]
   @@unique([candidateId, jobId])
   @@index([jobId, status])
   @@index([candidateId, placementId, status])
@@ -1898,6 +1961,8 @@ model InterviewProcess {
   companyId   String
   createdById String
   title       String
+  /// Made from this job's own rounds, for the people who applied to it.
+  jobId       String?
   description String?  @db.Text
   processType String   @default("HIRING")
   status      String   @default("DRAFT")
@@ -1906,10 +1971,12 @@ model InterviewProcess {
 
   company   Company                 @relation(fields: [companyId], references: [id], onDelete: Cascade)
   createdBy User                    @relation("InterviewProcessCreator", fields: [createdById], references: [id])
+  job       Job?                    @relation(fields: [jobId], references: [id], onDelete: SetNull)
   rounds    InterviewProcessRound[]
   invites   InterviewInvite[]
 
   @@index([companyId])
+  @@index([jobId])
 }
 
 /// One round inside a company's reusable interview process.
@@ -1996,10 +2063,29 @@ model InterviewInvite {
   sentBy         User                     @relation("InterviewInviteSender", fields: [sentById], references: [id])
   roundFeedbacks InterviewRoundFeedback[]
   videoAnswers   InterviewVideoAnswer[]
+  slots          InterviewSlot[]
 
   @@index([companyId])
   @@index([candidateId])
 }
+/// When and where one student's round happens.
+model InterviewSlot {
+  id         String   @id @default(cuid())
+  inviteId   String
+  roundOrder Int
+  startsAt   DateTime
+  isOnline   Boolean  @default(true)
+  /// The meeting link, or the address.
+  place      String?  @db.Text
+  note       String?  @db.VarChar(500)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  invite InterviewInvite @relation(fields: [inviteId], references: [id], onDelete: Cascade)
+
+  @@unique([inviteId, roundOrder])
+}
+
 
 /// A student's recorded answer to one question of a VIDEO_INTERVIEW round.
 /// Recorded again, it replaces the earlier take - until the company has
@@ -2265,6 +2351,8 @@ model Invite {
   roleId      String?
   campusRole  CampusRole?
   companyRole CompanyRole?
+  /// On a company invitation: the access the person will have once they join.
+  companyAccess Json?
 
   batchId   String?
   collegeId String?
@@ -2367,14 +2455,60 @@ model Internship {
   /// When the college marked the credits as sent to the student's ABC account.
   abcSubmittedAt DateTime?
 
+  /// The college's own faculty mentor: a college login, assigned by the placement cell.
+  /// Separate from the mentor at the organisation above, who evaluates through a link.
+  facultyMentorId String?
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  candidate Candidate       @relation(fields: [candidateId], references: [id], onDelete: Cascade)
-  logs      InternshipLog[]
+  candidate     Candidate              @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+  facultyMentor User?                  @relation("InternshipFacultyMentor", fields: [facultyMentorId], references: [id], onDelete: SetNull)
+  logs          InternshipLog[]
+  milestones    InternshipMilestone[]
+  evaluations   InternshipEvaluation[]
 
   @@index([collegeId, status])
   @@index([candidateId])
+  @@index([facultyMentorId])
+}
+
+/// A piece of work due during an internship: set by the college or the faculty
+/// mentor, handed in by the student, accepted (or sent back) by the mentor.
+model InternshipMilestone {
+  id             String    @id @default(cuid())
+  internshipId   String
+  title          String    @db.VarChar(200)
+  dueDate        DateTime
+  submittedAt    DateTime?
+  submissionNote String?   @db.Text
+  acceptedAt     DateTime?
+  /// What the mentor said when accepting it or sending it back.
+  feedback       String?   @db.Text
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  internship Internship @relation(fields: [internshipId], references: [id], onDelete: Cascade)
+
+  @@index([internshipId, dueDate])
+}
+
+/// One of the faculty mentor's periodic evaluations: five areas rated 1-5 and a note.
+model InternshipEvaluation {
+  id           String   @id @default(cuid())
+  internshipId String
+  evaluatorId  String
+  /// { punctuality, quality, initiative, communication, learning }: each 1-5.
+  scores       Json
+  /// The five averaged, times ten: 1.0-5.0 kept as 10-50 so it stays an integer.
+  overall      Int
+  note         String   @db.Text
+  createdAt    DateTime @default(now())
+
+  internship Internship @relation(fields: [internshipId], references: [id], onDelete: Cascade)
+  evaluator  User       @relation("InternshipEvaluator", fields: [evaluatorId], references: [id], onDelete: Cascade)
+
+  @@index([internshipId, createdAt])
 }
 
 /// A week's work, written by the student and signed off by the college.
@@ -2386,6 +2520,8 @@ model InternshipLog {
   summary      String    @db.Text
   reviewedAt   DateTime?
   reviewerNote String?   @db.Text
+  /// Days the student worked that week, 0-7: the attendance record.
+  daysPresent  Int?
   createdAt    DateTime  @default(now())
 
   internship Internship @relation(fields: [internshipId], references: [id], onDelete: Cascade)
@@ -2452,6 +2588,119 @@ model AptitudeAttempt {
 
   @@index([candidateId, createdAt])
   @@index([candidateId, questionId])
+}
+
+// --- tests written by the platform team (dev.baseline) ----------------------
+//
+// One engine, two kinds of test. The STARTING test is offered once, when a
+// student signs in, to measure where they start; it can be skipped, and at
+// most one is live. MOCK tests are practice: as many as the team publishes,
+// listed for students to take and retake. Each test belongs to a stream - one
+// of the platform's career interests, or General - so every field can have
+// its own, not only engineering.
+
+enum BaselineKind {
+  STARTING
+  MOCK
+}
+
+model BaselineTest {
+  id        String       @id @default(cuid())
+  kind      BaselineKind @default(STARTING)
+  title     String
+  intro     String?      @db.Text
+  /// A career interest from the platform's list, or "General" for everyone.
+  stream    String       @default("General") @db.VarChar(80)
+  /// Beginner, Intermediate or Advanced. Optional.
+  level     String?      @db.VarChar(20)
+  minutes   Int          @default(20)
+  /// Offered to students. One STARTING test at most; any number of mocks.
+  isActive  Boolean      @default(false)
+  /// Proctored: sat in full screen, with tab switches, leaving full screen and pasting recorded.
+  proctored Boolean      @default(true)
+
+  /// Whose library the test is in. Null: the platform's, seen by every
+  /// student. An institution: seen only by that institution's students.
+  tenantId    String?
+  /// Who wrote it. Kept when they leave, so the list still says who.
+  createdById String?
+  /// An author who cannot publish asked for it to be published. Cleared on publishing.
+  submittedAt DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  tenant       Tenant?            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  createdBy    User?              @relation("BaselineTestAuthor", fields: [createdById], references: [id], onDelete: SetNull)
+  questions    BaselineQuestion[]
+  attempts     BaselineAttempt[]
+  learnCourses LearnCourse[]
+  schedules    TestSchedule[]
+
+  @@index([isActive])
+  @@index([kind, isActive])
+  @@index([tenantId])
+  @@index([createdById])
+}
+
+model BaselineQuestion {
+  id          String   @id @default(cuid())
+  testId      String
+  /// The section's name, as the test's author wrote it: "Quantitative", "SEO", "Accounting".
+  section     String   @db.VarChar(80)
+  stem        String   @db.Text
+  /// How it is answered, the same kinds as a simulation's quick check:
+  ///   one   - pick the one right option (answerIndex)
+  ///   many  - tick every right option (answer: their positions)
+  ///   sort  - drag each item into its group (groups; answer: group per item)
+  ///   order - drag the items into order (options are written in the right order)
+  kind        String   @default("one") @db.VarChar(10)
+  /// string[] - the choices; for sort and order, the items.
+  options     Json
+  /// For `one`, the right option. For the other kinds, a placeholder.
+  answerIndex Int
+  /// number[] - for `many` the right options, for `sort` each item's group.
+  answer      Json?
+  /// string[] - for `sort`, the groups' names.
+  groups      Json?
+  explanation String?  @db.Text
+  position    Int      @default(0)
+  createdAt   DateTime @default(now())
+
+  test BaselineTest @relation(fields: [testId], references: [id], onDelete: Cascade)
+
+  @@index([testId, position])
+}
+
+enum BaselineStatus {
+  STARTED
+  SKIPPED
+  COMPLETED
+}
+
+model BaselineAttempt {
+  id          String         @id @default(cuid())
+  testId      String
+  candidateId String
+  /// 1 for the first go. A mock can be taken again; a starting test cannot.
+  number      Int            @default(1)
+  status      BaselineStatus
+  /// { [questionId]: chosenIndex } - what was sent at submit.
+  answers     Json?
+  score       Int?
+  total       Int?
+  /// { [section name]: { correct, total } } - kept so a later edit cannot change a past result.
+  sections    Json?
+  startedAt   DateTime?
+  finishedAt  DateTime?
+  createdAt   DateTime       @default(now())
+  updatedAt   DateTime       @updatedAt
+
+  test      BaselineTest @relation(fields: [testId], references: [id], onDelete: Cascade)
+  candidate Candidate    @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+
+  @@unique([testId, candidateId, number])
+  @@index([candidateId])
 }
 
 // --- mock interviews (dev.mockInterview) -----------------------------------
@@ -3548,6 +3797,9 @@ model WorkSimulation {
   coverUrl    String?              @db.VarChar(500)
   /// A short introduction from the team, as a YouTube or Vimeo link.
   videoUrl    String?              @db.VarChar(500)
+  /// More pictures and videos, in order: [{ kind: 'image' | 'video', url, caption? }].
+  /// A video is an upload of ours or a YouTube/Vimeo link. See companyApp/media.ts.
+  media       Json                 @default("[]")
   /// The career interest it belongs to - one of the platform's list - so it
   /// can be suggested to students who picked that field.
   field       String
@@ -3571,6 +3823,7 @@ model WorkSimulation {
   runs    WorkSimulationRun[]
 
   @@index([status, field])
+  opens WorkSimulationOpen[]
 }
 
 model WorkSimulationTask {
@@ -3591,6 +3844,12 @@ model WorkSimulationTask {
   pages        Json    @default("[]")
   /// How a student may hand it in: any of "text", "link", "file". At least one.
   handInKinds  Json    @default("[\"text\",\"link\",\"file\"]")
+  /// Videos and pictures that explain this task, each with its explanation.
+  /// Same shape as WorkSimulation.media.
+  media        Json    @default("[]")
+  /// Which files a hand-in may be, when files are allowed: pdf, image, excel,
+  /// word, powerpoint, video, zip. Empty means PDF and pictures. See companyApp/fileTypes.ts.
+  fileTypes    Json    @default("[]")
   minutes      Int     @default(45)
 
   simulation WorkSimulation               @relation(fields: [simulationId], references: [id], onDelete: Cascade)
@@ -3768,10 +4027,20 @@ model InternshipOffer {
   /// REMOTE, OFFICE or HYBRID.
   workMode  String    @db.VarChar(10)
   city      String?   @db.VarChar(80)
-  months    Int
+  /// INTERNSHIP or JOB.
+  kind        String    @default("INTERNSHIP") @db.VarChar(12)
+  /// Null for a job with no end date.
+  months      Int?
   startsOn  DateTime? @db.Date
   /// Rupees a month; null when it is unpaid.
   stipend   Int?
+  /// A job paid by the year: everything in it, and the part paid whatever happens.
+  ctc       Int?
+  fixedCtc  Int?
+  /// What has to be true before they join, in the company's words.
+  conditions String? @db.VarChar(1000)
+  /// The application this offer answers. They move together.
+  applicationId String?
   respondBy DateTime  @db.Date
   /// When the company promised the student pays nothing to take it.
   noFeeAt   DateTime
@@ -3786,10 +4055,349 @@ model InternshipOffer {
   company   Company            @relation(fields: [companyId], references: [id], onDelete: Cascade)
   candidate Candidate          @relation(fields: [candidateId], references: [id], onDelete: Cascade)
   run       WorkSimulationRun? @relation(fields: [runId], references: [id], onDelete: SetNull)
+  application Application? @relation(fields: [applicationId], references: [id], onDelete: SetNull)
   sentBy    User               @relation("OfferSender", fields: [sentById], references: [id], onDelete: Cascade)
 
   @@index([candidateId, status])
   @@index([companyId, status])
   @@index([runId])
+  @@index([applicationId])
   @@index([sentById])
+}
+
+/// A course in the Learn area: lessons with a video, notes and a quick check.
+///
+/// The same libraries as mock tests: the platform's (tenantId null), seen by
+/// every student, or one institution's own. Soft skills are a stream like any
+/// other. Progress is the student's own: nothing is certified or shown to
+/// anybody else.
+model LearnCourse {
+  id             String    @id @default(cuid())
+  title          String
+  summary        String?   @db.Text
+  stream         String    @default("General") @db.VarChar(80)
+  level          String?   @db.VarChar(20)
+  /// A mock test to practise with once the lessons are done. Optional.
+  practiceTestId String?
+  isActive       Boolean   @default(false)
+  tenantId       String?
+  createdById    String?
+  submittedAt    DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  tenant       Tenant?       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  createdBy    User?         @relation("LearnCourseAuthor", fields: [createdById], references: [id], onDelete: SetNull)
+  practiceTest BaselineTest? @relation(fields: [practiceTestId], references: [id], onDelete: SetNull)
+  lessons      LearnLesson[]
+
+  @@index([isActive])
+  @@index([tenantId])
+  @@index([createdById])
+  @@index([practiceTestId])
+}
+
+model LearnLesson {
+  id        String   @id @default(cuid())
+  courseId  String
+  /// Groups lessons into modules: "Getting started", "Interviews". Optional.
+  section   String?  @db.VarChar(80)
+  title     String
+  /// A YouTube or Vimeo link. Optional: a lesson can be notes alone.
+  videoUrl  String?  @db.VarChar(500)
+  /// What to read, under the video.
+  notes     String?  @db.Text
+  minutes   Int?
+  position  Int      @default(0)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  course    LearnCourse     @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  questions LearnQuestion[]
+  progress  LearnProgress[]
+
+  @@index([courseId, position])
+}
+
+/// A quick-check question at the end of a lesson. For soft skills, a
+/// situation with the best response marked.
+model LearnQuestion {
+  id          String   @id @default(cuid())
+  lessonId    String
+  stem        String   @db.Text
+  /// string[] - two to six choices.
+  options     Json
+  answerIndex Int
+  explanation String?  @db.Text
+  position    Int      @default(0)
+  createdAt   DateTime @default(now())
+
+  lesson LearnLesson @relation(fields: [lessonId], references: [id], onDelete: Cascade)
+
+  @@index([lessonId, position])
+}
+
+model LearnProgress {
+  id          String    @id @default(cuid())
+  lessonId    String
+  candidateId String
+  /// Their latest quick check.
+  score       Int?
+  total       Int?
+  answers     Json?
+  /// How many times they have taken the check, and their best score.
+  tries       Int       @default(0)
+  bestScore   Int?
+  completedAt DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  lesson    LearnLesson @relation(fields: [lessonId], references: [id], onDelete: Cascade)
+  candidate Candidate   @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+
+  @@unique([lessonId, candidateId])
+  @@index([candidateId])
+}
+
+/// What a student's screen noted while they answered one go at any test -
+/// a mock or the starting test, a Learn check, a simulation's quick check:
+/// time on each question, answers changed, questions skipped and returned
+/// to, time away from the page, and whether the clock ended it. Kept beside
+/// the go's result, for the student's own analysis and their admins' reports.
+/// Never shown to companies.
+model TestTrace {
+  id          String   @id @default(cuid())
+  candidateId String
+  /// STARTING, MOCK, LEARN or SIMULATION.
+  kind        String   @db.VarChar(12)
+  /// The test: a BaselineTest id, a LearnLesson id, or "taskId:pageId" for a simulation's check.
+  testId      String   @db.VarChar(100)
+  /// The go: a BaselineAttempt id, a WorkSimulationCheckAttempt id, or "progressId:try" for Learn.
+  attemptId   String   @db.VarChar(100)
+  /// TracedQuestion[] - each question in order, as marked when the go ended.
+  questions   Json
+  totalMs     Int
+  awayCount   Int      @default(0)
+  awayMs      Int      @default(0)
+  /// SUBMIT, or TIMEOUT when the clock sent it.
+  endedBy     String   @default("SUBMIT") @db.VarChar(10)
+  /// What proctoring noted: { fullscreen, fullscreenExits, windowLeaves, pastes, events[] }. Null when the test is not proctored.
+  proctor     Json?
+  /// Seconds past the time limit, by the server's clock, when the answers arrived. 0 within the grace.
+  overtimeSec Int      @default(0)
+  score       Int
+  total       Int
+  createdAt   DateTime @default(now())
+
+  candidate Candidate @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+
+  @@unique([kind, attemptId])
+  @@index([kind, testId])
+  @@index([candidateId, createdAt])
+}
+
+// Grievance redressal
+
+enum GrievanceCategory {
+  POSTING
+  APPLICATION
+  EVALUATION
+  CONDUCT
+  OTHER
+}
+
+/// Who raised it: decides who may see it and where it starts.
+enum GrievanceSide {
+  STUDENT
+  COMPANY
+  COLLEGE
+}
+
+/// Where it sits: with the college's placement cell, or escalated to the university (SPPU).
+enum GrievanceLevel {
+  COLLEGE
+  UNIVERSITY
+  /// About Apli.ai itself: handled by the platform team.
+  PLATFORM
+}
+
+enum GrievanceStatus {
+  /// Raised, not yet acknowledged by whoever handles it.
+  OPEN
+  /// Acknowledged and being worked on.
+  IN_PROGRESS
+  /// The handler says it is resolved; the raiser accepts it, or (at the college) escalates.
+  RESOLVED
+  /// Done: accepted by the raiser, or settled by the university.
+  CLOSED
+}
+
+/// A grievance about a posting, an application, an evaluation or someone's conduct.
+model Grievance {
+  id          String            @id @default(cuid())
+  /// A short number people can quote: G-000123.
+  number      Int               @unique @default(autoincrement())
+  raisedById  String
+  side        GrievanceSide
+  /// The college that handles it: the one it is about, or the student's it is about.
+  /// Null when it is about the university or Apli.ai itself.
+  collegeId   String?
+  /// Who it is about: COLLEGE, STUDENT, UNIVERSITY or PLATFORM.
+  about       String            @default("COLLEGE") @db.VarChar(12)
+  tenantId    String
+  companyId   String?
+  category    GrievanceCategory
+  subject     String            @db.VarChar(200)
+  description String            @db.Text
+  /// What it is about, in the raiser's words: a role, an application, a person.
+  reference   String?           @db.VarChar(200)
+  level       GrievanceLevel
+  status      GrievanceStatus   @default(OPEN)
+
+  /// Turnaround: by when someone must reply, and by when it must be resolved, at the current level.
+  respondBy        DateTime
+  resolveBy        DateTime
+  acknowledgedAt   DateTime?
+  escalatedAt      DateTime?
+  /// Why it went to the university: missed deadline, the raiser asked, or sent there directly.
+  escalationReason String?   @db.VarChar(300)
+  resolvedAt       DateTime?
+  resolution       String?   @db.Text
+  closedAt         DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  raisedBy User               @relation("GrievanceRaiser", fields: [raisedById], references: [id], onDelete: Cascade)
+  college  College?           @relation(fields: [collegeId], references: [id], onDelete: Cascade)
+  messages GrievanceMessage[]
+
+  @@index([collegeId, level, status])
+  @@index([tenantId, level, status])
+  @@index([raisedById])
+}
+
+/// The grievance's timeline: replies, and every change of state, in order.
+model GrievanceMessage {
+  id          String   @id @default(cuid())
+  grievanceId String
+  /// Null for what the system did by itself, such as escalating a missed deadline.
+  authorId    String?
+  /// RAISER, COLLEGE, UNIVERSITY or SYSTEM.
+  by          String   @db.VarChar(20)
+  /// MESSAGE, RAISED, ACKNOWLEDGED, RESOLVED, ESCALATED, REOPENED, CLOSED.
+  kind        String   @db.VarChar(20)
+  body        String?  @db.Text
+  createdAt   DateTime @default(now())
+
+  grievance Grievance @relation(fields: [grievanceId], references: [id], onDelete: Cascade)
+  author    User?     @relation("GrievanceAuthor", fields: [authorId], references: [id], onDelete: SetNull)
+
+  @@index([grievanceId, createdAt])
+}
+
+// The audit trail: every change, sign-in, download and refused request, by anyone.
+
+/// One thing someone did - or tried to do. Written by the server on every request
+/// that changes data, signs in or out, downloads a file, or is refused. Never
+/// updated and never deleted by the application: there is no route that can.
+/// Holds no form values - only which fields were sent - so no password or
+/// personal detail is copied into it.
+model AuditLog {
+  id         String   @id @default(cuid())
+  at         DateTime @default(now())
+  /// CHANGE, SIGN_IN, SIGN_IN_FAILED, SIGN_OUT, EXPORT, DENIED.
+  kind       String   @db.VarChar(20)
+  actorId    String?
+  actorRole  String?  @db.VarChar(20)
+  /// A copy of the name and email at the time, so the trail survives the account.
+  actorName  String?  @db.VarChar(200)
+  actorEmail String?  @db.VarChar(200)
+  tenantId   String?
+  collegeId  String?
+  companyId  String?
+  method     String   @db.VarChar(10)
+  /// The route as written in the code, e.g. /api/grievances/college/:id/:action.
+  route      String   @db.VarChar(300)
+  /// The path actually called.
+  path       String   @db.VarChar(500)
+  /// What was touched: the route's parameters (ids, the action).
+  params     Json     @default("{}")
+  /// The names of the fields sent - never their values.
+  fields     Json     @default("[]")
+  /// For a sign-in attempt, the email tried.
+  subject    String?  @db.VarChar(200)
+  status     Int
+  ip         String?  @db.VarChar(64)
+  userAgent  String?  @db.VarChar(300)
+  durationMs Int?
+
+  @@index([tenantId, at])
+  @@index([actorId, at])
+  @@index([kind, at])
+  @@index([at])
+}
+
+// MIS: tests scheduled for a batch.
+
+/// A mock test set for one batch, with a window to take it in. The students
+/// see it first on their mock tests, with the date it closes; the MIS console
+/// counts who took it in time.
+model TestSchedule {
+  id          String   @id @default(cuid())
+  tenantId    String
+  testId      String
+  batchId     String
+  opensAt     DateTime
+  closesAt    DateTime
+  note        String?  @db.VarChar(500)
+  createdById String?
+  createdAt   DateTime @default(now())
+
+  tenant    Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  test      BaselineTest @relation(fields: [testId], references: [id], onDelete: Cascade)
+  batch     Batch        @relation(fields: [batchId], references: [id], onDelete: Cascade)
+  createdBy User?        @relation("TestScheduleAuthor", fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@unique([testId, batchId])
+  @@index([tenantId, closesAt])
+  @@index([batchId])
+}
+
+/// Platform-wide settings the super admin changes from the console, one JSON
+/// value per key (e.g. "company.registration": which numbers each kind of
+/// business must give at sign-up, and which checks run on them).
+model PlatformSetting {
+  key         String   @id @db.VarChar(80)
+  value       Json
+  updatedAt   DateTime @updatedAt
+  updatedById String?
+}
+
+/// A student opened a job's page, kept once per student. The company is shown
+/// how many, never who: somebody who looked and did not apply has told it nothing.
+model JobOpen {
+  jobId       String
+  candidateId String
+  firstAt     DateTime @default(now())
+
+  job       Job       @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  candidate Candidate @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+
+  @@id([jobId, candidateId])
+  @@index([candidateId])
+}
+
+/// A student opened a simulation's page, kept once per student. As with
+/// JobOpen, the company is shown how many and never who.
+model WorkSimulationOpen {
+  simulationId String
+  candidateId  String
+  firstAt      DateTime @default(now())
+
+  simulation WorkSimulation @relation(fields: [simulationId], references: [id], onDelete: Cascade)
+  candidate  Candidate      @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+
+  @@id([simulationId, candidateId])
+  @@index([candidateId])
 }

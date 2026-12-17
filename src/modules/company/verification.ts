@@ -25,6 +25,8 @@ export function statusExplanation(status: CompanyStatus): string | null {
   switch (status) {
     case CompanyStatus.PENDING:
       return 'Your company is waiting to be verified. You can set up your profile and draft roles now - publishing opens once the university has reviewed you.';
+    case CompanyStatus.ON_HOLD:
+      return 'Apli.ai needs something from you before it can verify your company. Fix your sign-up details and send them again.';
     case CompanyStatus.REJECTED:
       return 'Your registration was not approved.';
     case CompanyStatus.SUSPENDED:

@@ -19,6 +19,7 @@ import {
 import { can } from '../roles/can.js';
 import { inTenant, requireTenantId } from '../tenants/tenant.context.js';
 import { operationsOverview } from './overview.service.js';
+import { adminDashboard } from './dashboard.service.js';
 import {
   activityQuery,
   activityStats,
@@ -285,6 +286,19 @@ adminRouter.get(
     // being "what is going on" and starts being an annual report.
     const days = z.coerce.number().int().min(7).max(365).default(30).parse(req.query.days ?? 30);
     res.json(await operationsOverview({ tenantId: requireTenantId(req), days }));
+  }),
+);
+
+/**
+ * GET /api/admin/dashboard - the figures the admin dashboard opens on: what is
+ * waiting, the headline numbers, eight weeks of movement, the student and
+ * hiring funnels, and every college side by side.
+ */
+adminRouter.get(
+  '/dashboard',
+  can('report:read'),
+  asyncHandler(async (req, res) => {
+    res.json(await adminDashboard(requireTenantId(req)));
   }),
 );
 

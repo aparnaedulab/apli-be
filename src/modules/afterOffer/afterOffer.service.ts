@@ -83,13 +83,17 @@ export async function ensureTracker(app: OfferApp): Promise<JoiningTracker> {
   const existing = await prisma.joiningTracker.findUnique({ where: { applicationId: app.id } });
   if (existing) return existing;
   try {
+    const offer = await prisma.internshipOffer.findFirst({
+      where: { applicationId: app.id, status: 'ACCEPTED' },
+      select: { startsOn: true },
+    });
     return await prisma.joiningTracker.create({
       data: {
         applicationId: app.id,
         candidateId: app.candidateId,
         companyId: app.job.companyId,
         collegeId: app.placement.collegeId,
-        expectedJoiningDate: app.job.joiningFrom,
+        expectedJoiningDate: offer?.startsOn ?? app.job.joiningFrom,
         history: [],
       },
     });
