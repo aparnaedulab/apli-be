@@ -85,7 +85,7 @@ studentAppRouter.get(
   }),
 );
 
-/** PUT /api/student-app/simulations/:slug/review  { stars, comment? } - once finished. */
+/** PUT /api/student-app/simulations/:slug/review  { stars, comment?, onHomePage? } - once finished. */
 studentAppRouter.put(
   '/simulations/:slug/review',
   asyncHandler(async (req, res) => {
@@ -93,6 +93,7 @@ studentAppRouter.put(
       .object({
         stars: z.coerce.number().int().min(1, 'Pick from one to five stars.').max(5, 'Pick from one to five stars.'),
         comment: z.string().trim().max(1000, 'Keep it under 1,000 characters.').optional(),
+        onHomePage: z.boolean().optional(),
       })
       .parse(req.body);
     res.json(await saveReview(requireCandidateId(req), req.params.slug!, body));

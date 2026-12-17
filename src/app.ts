@@ -1,4 +1,5 @@
 import { join, resolve } from 'node:path';
+import { landingRouter } from './modules/landing/landing.js';
 import express, { type Express, type Request, type Response } from 'express';
 import session from 'express-session';
 import MySQLStoreFactory from 'express-mysql-session';
@@ -231,6 +232,7 @@ export function createApp(): Express {
   api.use('/platform/learn', platformLearnRouter);
   api.use('/platform', platformRouter);
   api.use('/public', publicTenantRouter);
+  api.use('/public', landingRouter);
   // A student putting themselves on their college's roster, when the
   // institution has switched that on.
   api.use('/public', registerRouter);

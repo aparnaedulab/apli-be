@@ -56,6 +56,8 @@ const PUBLIC_ROUTES: ReadonlyArray<RegExp> = [
   /^\/public\/signup\/student$/,
   // A university or college asking to partner. A request, not an account.
   /^\/public\/partner-requests$/,
+  // What the home page shows: live simulations, their companies, reviews students chose to share.
+  /^\/public\/landing$/,
 
   // Mail, open on purpose so it can be driven from Postman without a session.
   // This makes anything that can reach the API able to send mail through this

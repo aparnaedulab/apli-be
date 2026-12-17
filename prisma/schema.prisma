@@ -3923,6 +3923,9 @@ model WorkSimulationReview {
   /// 1 to 5.
   stars     Int
   comment   String?  @db.Text
+  /// The student's own yes to this appearing on the home page, signed only
+  /// with their course and year. Never assumed: off until they tick it.
+  onHomePage Boolean @default(false)
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 

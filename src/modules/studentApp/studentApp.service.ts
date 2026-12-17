@@ -524,7 +524,7 @@ export async function simulationReviews(candidateId: string, slug: string) {
 }
 
 /** A student's stars and words on a simulation they finished. One each; saving again changes it. */
-export async function saveReview(candidateId: string, slug: string, input: { stars: number; comment?: string }) {
+export async function saveReview(candidateId: string, slug: string, input: { stars: number; comment?: string; onHomePage?: boolean }) {
   const row = await prisma.workSimulation.findFirst({ where: openTo(candidateId, slug), select: { id: true } });
   if (!row) throw notFound('That simulation is not open.');
   const run = await prisma.workSimulationRun.findUnique({
@@ -533,10 +533,12 @@ export async function saveReview(candidateId: string, slug: string, input: { sta
   });
   if (run?.status !== RunStatus.COMPLETED) throw forbidden('Finish the simulation first, then say what it was like.');
   const comment = input.comment?.trim() || null;
+  // Words are the only thing the home page could show, so no words, no yes.
+  const onHomePage = Boolean(input.onHomePage && comment);
   await prisma.workSimulationReview.upsert({
     where: { runId: run.id },
-    create: { runId: run.id, stars: input.stars, comment },
-    update: { stars: input.stars, comment },
+    create: { runId: run.id, stars: input.stars, comment, onHomePage },
+    update: { stars: input.stars, comment, onHomePage },
   });
   return simulationDetail(candidateId, slug);
 }
