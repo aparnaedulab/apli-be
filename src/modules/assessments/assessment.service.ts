@@ -1,6 +1,7 @@
 import { AssessmentStatus as A, Prisma } from '@prisma/client';
 import { prisma } from '../../lib/prisma.js';
 import { badRequest } from '../../lib/errors.js';
+import { mark, testAsCheck, type Answers } from '../companyApp/pages.js';
 
 /**
  * Assessments: a test somebody is asked to sit.
@@ -50,6 +51,8 @@ const include = {
       durationMin: true,
       supervised: true,
       retakes: true,
+      questions: true,
+      passPct: true,
       company: { select: { id: true, name: true } },
       college: { select: { id: true, name: true } },
     },
@@ -80,6 +83,9 @@ export function serialise(row: Loaded) {
     dueAt: row.dueAt,
     submittedRef: row.submittedRef,
     submittedAt: row.submittedAt,
+    startedAt: row.startedAt,
+    /** When the clock runs out, on a timed test taken on Apli.ai that has started. */
+    endsAt: endsAt(row),
     score: row.score,
     maxScore: row.maxScore,
     feedback: row.feedback,
@@ -92,6 +98,10 @@ export function serialise(row: Loaded) {
       durationMin: a.durationMin,
       supervised: a.supervised,
       retakes: a.retakes,
+      /** Taken here on Apli.ai, rather than at `url`. The questions themselves are never in a list. */
+      hosted: Array.isArray(a.questions) && a.questions.length > 0,
+      questionCount: Array.isArray(a.questions) ? a.questions.length : 0,
+      passPct: a.passPct,
       /** Who set it - and, by the same token, who may read the result. */
       setBy: a.company?.name ?? a.college?.name ?? 'Your placement cell',
       setByKind: a.company ? ('company' as const) : ('college' as const),
@@ -223,4 +233,88 @@ export async function nextAttempt(assignmentId: string): Promise<number> {
   }
 
   return taken + 1;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Tests taken on Apli.ai                                                      */
+/* -------------------------------------------------------------------------- */
+
+/** Time for the last answers to arrive after the clock reaches zero. */
+export const GRACE_MS = 2 * 60 * 1000;
+
+export function endsAt(row: { startedAt: Date | null; assessment: { durationMin: number | null } }): Date | null {
+  if (!row.startedAt || !row.assessment.durationMin) return null;
+  return new Date(row.startedAt.getTime() + row.assessment.durationMin * 60_000);
+}
+
+/** The clock ran out, with its grace, and nothing was handed in. */
+export const isOver = (row: { startedAt: Date | null; submittedAt: Date | null; assessment: { durationMin: number | null } }) => {
+  const end = endsAt(row);
+  return !row.submittedAt && end !== null && Date.now() > end.getTime() + GRACE_MS;
+};
+
+const pct = (score: number, total: number) => (total ? (score / total) * 100 : 0);
+
+/**
+ * Hand a test in and mark it.
+ *
+ * The marked questions are scored here. With no written answers and a pass
+ * mark set, the result is decided now and the student told; otherwise it
+ * waits for the company, which reads the written answers and decides.
+ */
+export async function finish(assignmentId: string, answers: Answers) {
+  const row = await prisma.assessmentAssignment.findUniqueOrThrow({
+    where: { id: assignmentId },
+    include: { assessment: { select: { questions: true, passPct: true, title: true, company: { select: { name: true } } } }, candidate: { select: { userId: true } } },
+  });
+  const check = testAsCheck(row.assessment.questions);
+  if (!check) throw badRequest('This test is taken outside Apli.ai.');
+  const marked = mark(check, answers);
+  const written = check.questions.some((q) => q.kind === 'text');
+  const decided = !written && row.assessment.passPct !== null && marked.total > 0;
+  const passed = decided && pct(marked.score, marked.total) >= row.assessment.passPct!;
+  const now = new Date();
+
+  return prisma.$transaction(async (tx) => {
+    // Only once: a second hand-in of the same attempt changes nothing.
+    const done = await tx.assessmentAssignment.updateMany({
+      where: { id: row.id, submittedAt: null },
+      data: {
+        answers,
+        submittedAt: now,
+        status: decided ? (passed ? A.PASSED : A.FAILED) : A.SUBMITTED,
+        score: marked.score,
+        maxScore: marked.total,
+        ...(decided ? { reviewedAt: now } : {}),
+      },
+    });
+    if (done.count && decided) {
+      await tx.notification.create({
+        data: {
+          userId: row.candidate.userId,
+          type: 'assessment.result',
+          title: passed ? 'You cleared a test' : 'Your test result',
+          body: `${row.assessment.company?.name ?? 'The company'}: ${row.assessment.title}. You had ${marked.score} of ${marked.total} right${passed ? ', which clears it.' : '.'}`,
+          link: '/student/assessments',
+          payload: { assignmentId: row.id },
+        },
+      });
+    }
+    return tx.assessmentAssignment.findUniqueOrThrow({ where: { id: row.id }, include });
+  });
+}
+
+/**
+ * Hand in, with whatever was saved, any test whose time ran out without the
+ * student finishing - a closed laptop is not a way to stop the clock.
+ * Worked out when somebody looks, like a missed due date.
+ */
+export async function settleOverdue(where: Prisma.AssessmentAssignmentWhereInput) {
+  const open = await prisma.assessmentAssignment.findMany({
+    where: { ...where, startedAt: { not: null }, submittedAt: null, status: A.ASSIGNED },
+    select: { id: true, startedAt: true, submittedAt: true, answers: true, assessment: { select: { durationMin: true } } },
+  });
+  for (const r of open.filter(isOver)) {
+    await finish(r.id, (r.answers ?? {}) as Answers);
+  }
 }

@@ -91,6 +91,28 @@ const orderSchema = z.object({
 
 const questionSchema = z.union([textSchema, choiceSchema, sortSchema, orderSchema]);
 
+/** The most questions one test can hold. */
+export const MAX_TEST_QUESTIONS = 40;
+
+/**
+ * A test taken on Apli.ai: questions of the same kinds as a quick check,
+ * more of them, with ids filled in where missing.
+ */
+export const testQuestionsSchema = z
+  .array(questionSchema)
+  .min(1, 'Add at least one question.')
+  .max(MAX_TEST_QUESTIONS, `Up to ${MAX_TEST_QUESTIONS} questions.`)
+  .transform((qs) =>
+    qs.map((q) => ({ ...q, id: q.id ?? newId(), explain: q.explain || null, ...(q.kind === 'text' ? { hint: q.hint || null } : {}) })),
+  );
+
+/** A test's questions as one check page, so the same marking reads them. */
+export function testAsCheck(raw: unknown): CheckPage | null {
+  if (!Array.isArray(raw) || raw.length === 0) return null;
+  const [page] = readPages([{ id: 'test', kind: 'check', title: 'Test', questions: raw }]);
+  return (page as CheckPage) ?? null;
+}
+
 const readSchema = z.object({
   id,
   kind: z.literal('read'),

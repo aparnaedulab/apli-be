@@ -143,6 +143,23 @@ const schema = z.object({
   EMAIL_SNS_TOKEN: optional(z.string().trim().min(1)),
 
   /**
+   * Live video in interviews, on a Jitsi server. JITSI_DOMAIN is its address
+   * (e.g. meet.example.com, no https://). With JITSI_APP_ID and JITSI_SECRET
+   * the server only lets in people holding a pass Apli.ai signed; without
+   * them, anyone with the room's name could join, so set them everywhere but
+   * a test server. Unset JITSI_DOMAIN: no built-in video, meeting links only.
+   */
+  JITSI_DOMAIN: optional(z.string().trim().regex(/^[a-z0-9.-]+(:\d+)?$/i, 'JITSI_DOMAIN is the address only, e.g. meet.example.com')),
+  JITSI_APP_ID: optional(z.string().trim().min(1)),
+  JITSI_SECRET: optional(z.string().min(16, 'JITSI_SECRET must be at least 16 characters.')),
+  /**
+   * The "sub" a pass carries. "*" (the default) is valid on any domain of
+   * the server; set the server's own XMPP domain (meet.jitsi on the Docker
+   * install) to be stricter. Each pass names its room either way.
+   */
+  JITSI_TOKEN_SUB: z.preprocess((v) => (v === '' ? undefined : v), z.string().trim().min(1).default('*')),
+
+  /**
    * Which field of the send request carries the HTML body.
    *
    * Services disagree, and one that ignores a field it does not recognise

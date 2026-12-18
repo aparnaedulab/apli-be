@@ -1,3 +1,4 @@
+import { levelFor, pickAtLevel } from './adaptive.js';
 import { ApplicationStatus, type AptitudeSection, type Prisma } from '@prisma/client';
 import { prisma } from '../../lib/prisma.js';
 import { badRequest, notFound } from '../../lib/errors.js';
@@ -34,7 +35,7 @@ async function attemptRows(candidateId: string): Promise<AttemptRow[]> {
       questionId: true,
       correct: true,
       createdAt: true,
-      question: { select: { topic: true, section: true } },
+      question: { select: { topic: true, section: true, difficulty: true } },
     },
     orderBy: { createdAt: 'asc' },
   });
@@ -42,6 +43,7 @@ async function attemptRows(candidateId: string): Promise<AttemptRow[]> {
     questionId: r.questionId,
     topic: r.question.topic,
     section: r.question.section,
+    difficulty: r.question.difficulty,
     correct: r.correct,
     createdAt: r.createdAt,
   }));
@@ -235,6 +237,7 @@ export async function aptitudeOverview(candidateId: string, tenantId: string | u
           questions: q._count._all,
           attempts: s?.attempts ?? 0,
           accuracy: s ? Math.round(s.accuracy * 100) : null,
+          level: levelFor(rows.filter((r) => r.topic === q.topic)),
         };
       })
       .sort((a, b) => a.topic.localeCompare(b.topic)),
@@ -290,7 +293,11 @@ export async function startSession(
       select: PUBLIC_QUESTION,
     });
     if (pool.length === 0) throw notFound('There are no questions on that topic yet.');
-    return { mode: input.mode, timeLimitSec: null, questions: shuffle(pool).slice(0, TOPIC_SIZE) };
+    // Drawn at the student's level in this topic.
+    const rows = (await attemptRows(candidateId)).filter((r) => r.topic === input.topic);
+    const level = levelFor(rows);
+    const right = new Set(rows.filter((r) => r.correct).map((r) => r.questionId));
+    return { mode: input.mode, timeLimitSec: null, level, questions: pickAtLevel(pool, level, TOPIC_SIZE, right, shuffle) };
   }
 
   if (input.mode === 'MIXED') {
@@ -301,8 +308,12 @@ export async function startSession(
       select: PUBLIC_QUESTION,
     });
     const per = Math.ceil(MIXED_SIZE / sections.length);
-    const picked = sections.flatMap((s) => shuffle(pool.filter((q) => q.section === s)).slice(0, per));
-    return { mode: input.mode, timeLimitSec: MIXED_SECONDS, questions: shuffle(picked).slice(0, MIXED_SIZE) };
+    // Each section at the student's level in it.
+    const rows = await attemptRows(candidateId);
+    const right = new Set(rows.filter((r) => r.correct).map((r) => r.questionId));
+    const levels = Object.fromEntries(sections.map((s) => [s, levelFor(rows.filter((r) => r.section === s))]));
+    const picked = sections.flatMap((s) => pickAtLevel(pool.filter((q) => q.section === s), levels[s]!, per, right, shuffle));
+    return { mode: input.mode, timeLimitSec: MIXED_SECONDS, levels, questions: shuffle(picked).slice(0, MIXED_SIZE) };
   }
 
   // REVIEW: last-answered-wrong questions first, then fresh questions from the
@@ -334,7 +345,7 @@ export async function answerQuestion(
 ) {
   const q = await prisma.aptitudeQuestion.findFirst({
     where: { ...bankFor(tenantId), id: input.questionId },
-    select: { id: true, answerIndex: true, explanation: true, options: true },
+    select: { id: true, answerIndex: true, explanation: true, options: true, topic: true },
   });
   if (!q) throw notFound('That question is not in your practice bank.');
   const options = Array.isArray(q.options) ? q.options : [];
@@ -350,7 +361,15 @@ export async function answerQuestion(
       timeMs: input.timeMs ?? null,
     },
   });
-  return { correct, answerIndex: q.answerIndex, explanation: q.explanation };
+  // Their level in this topic now, so the screen can say when it moves.
+  const topicRows = (await attemptRows(candidateId)).filter((r) => r.topic === q.topic);
+  return {
+    correct,
+    answerIndex: q.answerIndex,
+    explanation: q.explanation,
+    level: levelFor(topicRows),
+    levelBefore: levelFor(topicRows.slice(0, -1)),
+  };
 }
 
 /* -------------------------------------------------------------------------- */

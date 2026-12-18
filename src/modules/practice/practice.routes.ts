@@ -13,6 +13,7 @@ import {
   saveReadiness,
   startSession,
 } from './practice.service.js';
+import { dropPlan, planView, startPlan, tickTask } from './prepPlan.js';
 
 /**
  * Readiness score and plan, and aptitude practice.
@@ -48,6 +49,50 @@ practiceRouter.post(
   asyncHandler(async (req, res) => {
     const { answers } = answersSchema.parse(req.body);
     res.status(201).json(await saveReadiness(requireCandidateId(req), answers));
+  }),
+);
+
+/* --- the 60 to 90-day plan ----------------------------------------------- */
+
+/** GET /api/practice/plan - the student's plan, if they have started one. */
+practiceRouter.get(
+  '/plan',
+  requireRole('CANDIDATE'),
+  requireModule('dev.readiness'),
+  asyncHandler(async (req, res) => {
+    res.json(await planView(requireCandidateId(req)));
+  }),
+);
+
+/** POST /api/practice/plan - start a plan, or start again. */
+practiceRouter.post(
+  '/plan',
+  requireRole('CANDIDATE'),
+  requireModule('dev.readiness'),
+  asyncHandler(async (req, res) => {
+    const { days } = z.object({ days: z.number().int() }).parse(req.body);
+    res.status(201).json(await startPlan(requireCandidateId(req), days));
+  }),
+);
+
+/** PUT /api/practice/plan/tasks/:key - tick or untick one task. */
+practiceRouter.put(
+  '/plan/tasks/:key',
+  requireRole('CANDIDATE'),
+  requireModule('dev.readiness'),
+  asyncHandler(async (req, res) => {
+    const { done } = z.object({ done: z.boolean() }).parse(req.body);
+    res.json(await tickTask(requireCandidateId(req), String(req.params.key), done));
+  }),
+);
+
+/** DELETE /api/practice/plan - stop the plan. */
+practiceRouter.delete(
+  '/plan',
+  requireRole('CANDIDATE'),
+  requireModule('dev.readiness'),
+  asyncHandler(async (req, res) => {
+    res.json(await dropPlan(requireCandidateId(req)));
   }),
 );
 

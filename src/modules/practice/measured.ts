@@ -330,6 +330,35 @@ export async function loadEvidenceMany(candidateIds: string[]): Promise<Map<stri
 const ACTIVE = [ApplicationStatus.APPLIED, ApplicationStatus.UNDER_REVIEW, ApplicationStatus.IN_ROUND];
 
 /** Companies to show readiness for: the ones applied to, then open ones the student can apply to. */
+/**
+ * Readiness for one role, for its page before applying: what its rounds test,
+ * the skills it asks for, and the one thing to do next. Never stops anyone
+ * applying - it is a guide, not a gate.
+ */
+export async function readinessForJob(candidateId: string, jobId: string) {
+  const [job, mySkills, evidence, applied] = await Promise.all([
+    prisma.job.findUniqueOrThrow({
+      where: { id: jobId },
+      select: { id: true, title: true, company: { select: { name: true } }, rounds: { select: { type: true } }, skills: { select: { skill: { select: { name: true } } } } },
+    }),
+    prisma.candidateSkill.findMany({ where: { candidateId }, select: { skill: { select: { name: true } } } }),
+    loadEvidence(candidateId),
+    prisma.application.count({ where: { candidateId, jobId } }),
+  ]);
+  return {
+    ...companyReadiness(measureAreas(evidence), {
+      jobId: job.id,
+      company: job.company.name,
+      role: job.title,
+      applied: applied > 0,
+      roundTypes: job.rounds.map((r) => r.type),
+      skills: job.skills.map((s) => s.skill.name),
+      mySkills: new Set(mySkills.map((s) => s.skill.name.toLowerCase())),
+    }),
+    disclaimer: DISCLAIMER,
+  };
+}
+
 export async function companiesFor(candidateId: string, areas: AreaResult[], limit = 8) {
   const ctx = await loadCandidateContext(candidateId);
   const jobSelect = {

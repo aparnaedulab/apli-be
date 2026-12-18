@@ -279,6 +279,9 @@ export function serialiseProfile(candidate: LoadedProfile) {
     // What they chose last time they built one here, so the builder can open
     // where they left it rather than at a blank form.
     resumeBuild: candidate.resumeBuild,
+    introVideo: candidate.introVideoUrl
+      ? { url: candidate.introVideoUrl, seconds: candidate.introVideoSeconds, at: candidate.introVideoAt }
+      : null,
     course: candidate.course,
     specialisation: candidate.specialisation,
     cgpa: candidate.cgpa,

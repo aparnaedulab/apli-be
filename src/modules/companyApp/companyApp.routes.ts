@@ -13,7 +13,8 @@ import { simulationAnalytics } from './analytics.js';
 import { dashboard } from './dashboard.js';
 import { workDesk } from './simulationDesk.js';
 import { companyStudent, hiringToday, workByStudent } from './students.js';
-import { companyOffers, offerSchema, sendOffer, withdrawOffer } from './offers.js';
+import { companyOffers, extendOffers, offerSchema, sendOffer, withdrawOffer } from './offers.js';
+import ExcelJS from 'exceljs';
 import { requireCompanyId, requireRole } from '../../middleware/auth.js';
 import { requirePlatform } from '../tenants/tenant.context.js';
 import {
@@ -307,6 +308,71 @@ companyAppRouter.post(
   asyncHandler(async (req, res) => {
     const body = offerSchema.parse(req.body);
     res.status(201).json({ offers: await sendOffer(requireCompanyId(req), req.session.userId!, body) });
+  }),
+);
+
+/** POST /api/company-app/offers/extend - more time to answer, for several offers at once. */
+companyAppRouter.post(
+  '/offers/extend',
+  asyncHandler(async (req, res) => {
+    const body = z
+      .object({
+        ids: z.array(id).min(1, 'Choose at least one offer.').max(500),
+        respondBy: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Pick a date.').transform((d) => new Date(d)),
+      })
+      .parse(req.body);
+    res.json(await extendOffers(requireCompanyId(req), body.ids, body.respondBy));
+  }),
+);
+
+/** GET /api/company-app/offers/export.xlsx?ids=a,b - the chosen offers (or all) as a spreadsheet. The audit trail records it. */
+companyAppRouter.get(
+  '/offers/export.xlsx',
+  asyncHandler(async (req, res) => {
+    const q = z.object({ ids: z.string().max(20000).optional() }).parse(req.query);
+    const ids = q.ids ? new Set(q.ids.split(',').filter(Boolean)) : null;
+    const offers = (await companyOffers(requireCompanyId(req))).filter((o) => !ids || ids.has(o.id));
+
+    const wb = new ExcelJS.Workbook();
+    const sheet = wb.addWorksheet('Offers', { views: [{ state: 'frozen', ySplit: 1 }] });
+    sheet.columns = [
+      { header: 'Student', key: 'name', width: 26 },
+      { header: 'Email', key: 'email', width: 30 },
+      { header: 'College or department', key: 'college', width: 34 },
+      { header: 'Course', key: 'course', width: 22 },
+      { header: 'Role', key: 'role', width: 26 },
+      { header: 'Job or internship', key: 'kind', width: 14 },
+      { header: 'Status', key: 'status', width: 22 },
+      { header: 'Reply by', key: 'respondBy', width: 12 },
+      { header: 'Joining', key: 'startsOn', width: 12 },
+      { header: 'CTC a year', key: 'ctc', width: 12 },
+      { header: 'Pay a month', key: 'stipend', width: 12 },
+      { header: 'Sent by', key: 'sentBy', width: 20 },
+      { header: 'Sent on', key: 'createdAt', width: 12 },
+    ];
+    sheet.getRow(1).font = { bold: true };
+    const STATUS: Record<string, string> = { SENT: 'Waiting for an answer', ACCEPTED: 'Accepted', DECLINED: 'Declined', WITHDRAWN: 'Withdrawn', LAPSED: 'Reply date passed' };
+    for (const o of offers) {
+      sheet.addRow({
+        name: o.student.name,
+        email: o.student.email,
+        college: o.student.college ?? '',
+        course: o.student.course ?? '',
+        role: o.role,
+        kind: o.kind === 'JOB' ? 'Job' : 'Internship',
+        status: STATUS[o.status] ?? o.status,
+        respondBy: o.respondBy,
+        startsOn: o.startsOn ?? '',
+        ctc: o.ctc ?? '',
+        stipend: o.stipend ?? '',
+        sentBy: o.sentBy,
+        createdAt: o.createdAt,
+      });
+    }
+    for (const k of ['respondBy', 'startsOn', 'createdAt']) sheet.getColumn(k).numFmt = 'dd mmm yyyy';
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', 'attachment; filename="Offers.xlsx"');
+    res.send(Buffer.from(await wb.xlsx.writeBuffer()));
   }),
 );
 

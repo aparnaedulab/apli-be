@@ -719,6 +719,8 @@ model Company {
   internshipOffers     InternshipOffer[]
   interviewProcesses   InterviewProcess[]
   interviewInvites     InterviewInvite[]
+  groupDiscussions     GroupDiscussion[]
+  codeQuestions        CodeQuestion[]
 
   @@index([status])
   @@index([industryId])
@@ -992,6 +994,12 @@ model Candidate {
   about     String? @db.Text
   resumeUrl String?
 
+  /// An optional recorded introduction of up to a minute. Companies the
+  /// student applies to see it beside their profile; it is never required.
+  introVideoUrl     String?
+  introVideoSeconds Int?
+  introVideoAt      DateTime?
+
   /// What the student chose the last time they built a resume here.
   ///
   /// Kept so coming back to change one line does not mean making every
@@ -1140,11 +1148,13 @@ model Candidate {
   driveRegistrations CampusDriveRegistration[]
   learnProgress      LearnProgress[]
   testTraces         TestTrace[]
+  jobOpens           JobOpen[]
+  simulationOpens    WorkSimulationOpen[]
+  savedJobs          SavedJob[]
+  prepPlan           PrepPlan?
 
   @@index([collegeId])
   @@index([collegeProgramId])
-  jobOpens JobOpen[]
-  simulationOpens WorkSimulationOpen[]
 }
 
 /// Who put a row on a student's profile.
@@ -1379,6 +1389,37 @@ model Placement {
 // ---------------------------------------------------------------------------
 // Jobs
 // ---------------------------------------------------------------------------
+
+/// A job a student keeps to come back to. Private to the student: the company
+/// never sees who saved its job.
+/// A student's own 60 to 90-day preparation plan, built from their starting test. One at a time.
+model PrepPlan {
+  id          String   @id @default(cuid())
+  candidateId String   @unique
+  days        Int
+  startedAt   DateTime @default(now())
+  /// What it was built from: the starting test's sections, weakest first, or nothing.
+  basis       Json
+  /// Keys of the tasks the student has ticked.
+  done        Json
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  candidate Candidate @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+}
+
+model SavedJob {
+  id          String   @id @default(cuid())
+  candidateId String
+  jobId       String
+  createdAt   DateTime @default(now())
+
+  candidate Candidate @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+  job       Job       @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  @@unique([candidateId, jobId])
+  @@index([jobId])
+}
 
 model Job {
   id               String  @id @default(cuid())
@@ -1638,9 +1679,11 @@ model Job {
   campusDrives    CampusDriveJob[]
 
   interviewProcesses InterviewProcess[]
+  opens              JobOpen[]
+  savedBy            SavedJob[]
+
   @@index([companyId])
   @@index([status, deadline])
-  opens JobOpen[]
 }
 
 /// The courses a job is open to. Empty means "any course".
@@ -1928,6 +1971,7 @@ model Application {
   assessments  AssessmentAssignment[]
 
   offers InternshipOffer[]
+
   @@unique([candidateId, jobId])
   @@index([jobId, status])
   @@index([candidateId, placementId, status])
@@ -1969,11 +2013,12 @@ model InterviewProcess {
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
-  company   Company                 @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  createdBy User                    @relation("InterviewProcessCreator", fields: [createdById], references: [id])
-  job       Job?                    @relation(fields: [jobId], references: [id], onDelete: SetNull)
-  rounds    InterviewProcessRound[]
-  invites   InterviewInvite[]
+  company          Company                 @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  createdBy        User                    @relation("InterviewProcessCreator", fields: [createdById], references: [id])
+  job              Job?                    @relation(fields: [jobId], references: [id], onDelete: SetNull)
+  rounds           InterviewProcessRound[]
+  invites          InterviewInvite[]
+  groupDiscussions GroupDiscussion[]
 
   @@index([companyId])
   @@index([jobId])
@@ -2057,17 +2102,21 @@ model InterviewInvite {
   createdAt         DateTime  @default(now())
   updatedAt         DateTime  @updatedAt
 
-  company        Company                  @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  candidate      Candidate                @relation(fields: [candidateId], references: [id], onDelete: Cascade)
-  process        InterviewProcess         @relation(fields: [processId], references: [id], onDelete: Cascade)
-  sentBy         User                     @relation("InterviewInviteSender", fields: [sentById], references: [id])
-  roundFeedbacks InterviewRoundFeedback[]
-  videoAnswers   InterviewVideoAnswer[]
-  slots          InterviewSlot[]
+  company         Company                  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  candidate       Candidate                @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+  process         InterviewProcess         @relation(fields: [processId], references: [id], onDelete: Cascade)
+  sentBy          User                     @relation("InterviewInviteSender", fields: [sentById], references: [id])
+  roundFeedbacks  InterviewRoundFeedback[]
+  videoAnswers    InterviewVideoAnswer[]
+  slots           InterviewSlot[]
+  discussionSeats GroupDiscussionSeat[]
+  codePads        CodePad[]
+  callVisits      CallVisit[]
 
   @@index([companyId])
   @@index([candidateId])
 }
+
 /// When and where one student's round happens.
 model InterviewSlot {
   id         String   @id @default(cuid())
@@ -2085,7 +2134,6 @@ model InterviewSlot {
 
   @@unique([inviteId, roundOrder])
 }
-
 
 /// A student's recorded answer to one question of a VIDEO_INTERVIEW round.
 /// Recorded again, it replaces the earlier take - until the company has
@@ -2108,6 +2156,116 @@ model InterviewVideoAnswer {
 }
 
 /// Feedback recorded by the company for one round of an interview invite.
+/// One person's time in an interview's video call: from joining to leaving.
+/// A new row each time they join, so a dropped call shows as two.
+model CallVisit {
+  id           String    @id @default(cuid())
+  inviteId     String?
+  discussionId String?
+  roundOrder   Int
+  userId       String
+  /// COMPANY or STUDENT
+  side         String    @db.VarChar(10)
+  joinedAt     DateTime  @default(now())
+  /// Last sign of life while in the call; leaving sets it one last time.
+  seenAt       DateTime  @default(now())
+  leftAt       DateTime?
+
+  invite     InterviewInvite? @relation(fields: [inviteId], references: [id], onDelete: Cascade)
+  discussion GroupDiscussion? @relation(fields: [discussionId], references: [id], onDelete: Cascade)
+
+  @@index([inviteId, roundOrder])
+  @@index([discussionId])
+}
+
+/// A shared code editor for one live interview round: the interviewer sets a
+/// question, the student writes code, both see it as it is typed. Whoever is
+/// typing holds the pen for a moment, so two people never overwrite each
+/// other. Kept after the interview with the code as it ended.
+model CodePad {
+  id         String    @id @default(cuid())
+  inviteId   String
+  roundOrder Int
+  question   String?   @db.Text
+  language   String    @default("python") @db.VarChar(20)
+  code       String    @db.LongText
+  /// Goes up with every change, so each side knows when it is behind.
+  version    Int       @default(0)
+  penUserId  String?
+  penUntil   DateTime?
+  /// When the interviewer ended it: the code is read-only after.
+  closedAt   DateTime?
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  invite InterviewInvite @relation(fields: [inviteId], references: [id], onDelete: Cascade)
+
+  @@unique([inviteId, roundOrder])
+}
+
+/// A company's own coding questions, ready to drop into a coding pad.
+model CodeQuestion {
+  id          String   @id @default(cuid())
+  companyId   String
+  title       String   @db.VarChar(160)
+  prompt      String   @db.Text
+  /// Code the student starts from, if any.
+  starter     String?  @db.Text
+  language    String?  @db.VarChar(20)
+  createdById String
+  createdAt   DateTime @default(now())
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@index([companyId])
+}
+
+/// One sitting of a group discussion round: several invited students at the
+/// same time and place, on one topic, scored side by side. Each student's
+/// result still lands on their own invite as that round's feedback.
+model GroupDiscussion {
+  id          String    @id @default(cuid())
+  companyId   String
+  processId   String
+  roundOrder  Int
+  /// What they discuss. For the company: students hear it when it starts.
+  topic       String    @db.Text
+  startsAt    DateTime
+  durationMin Int       @default(20)
+  isOnline    Boolean   @default(true)
+  /// The meeting link, or the address.
+  place       String?   @db.Text
+  note        String?   @db.VarChar(500)
+  createdById String
+  /// When the company gave its results; the sitting is closed after.
+  decidedAt   DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  company    Company               @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  process    InterviewProcess      @relation(fields: [processId], references: [id], onDelete: Cascade)
+  seats      GroupDiscussionSeat[]
+  callVisits CallVisit[]
+
+  @@index([companyId, startsAt])
+}
+
+/// One student in a group discussion, with the company's marks for them.
+model GroupDiscussionSeat {
+  id           String  @id @default(cuid())
+  discussionId String
+  inviteId     String
+  /// Each criterion's mark, 1 to 5, by key.
+  scores       Json?
+  notes        String? @db.Text
+
+  discussion GroupDiscussion @relation(fields: [discussionId], references: [id], onDelete: Cascade)
+  invite     InterviewInvite @relation(fields: [inviteId], references: [id], onDelete: Cascade)
+
+  @@unique([discussionId, inviteId])
+  @@index([inviteId])
+}
+
 model InterviewRoundFeedback {
   id         String   @id @default(cuid())
   inviteId   String
@@ -2348,9 +2506,9 @@ model Invite {
 
   /// The role this invitation grants. Null on a student invitation,
   /// which grants none.
-  roleId      String?
-  campusRole  CampusRole?
-  companyRole CompanyRole?
+  roleId        String?
+  campusRole    CampusRole?
+  companyRole   CompanyRole?
   /// On a company invitation: the access the person will have once they join.
   companyAccess Json?
 
@@ -3412,6 +3570,21 @@ model Assessment {
   /// Attempts allowed beyond the first.
   retakes Int @default(0)
 
+  /// The questions, when the test is taken on Apli.ai: the same kinds as a
+  /// simulation's quick check, with the answers. Null for a test taken on
+  /// the company's own platform at `url`.
+  questions Json?
+
+  /// The share of marked questions, in percent, that passes. With no written
+  /// questions the result is then decided the moment the student finishes;
+  /// without it, or with written answers, the company decides.
+  passPct Int?
+
+  /// When a company shared this test's questions, with their answers, as
+  /// practice in its preparation hub. Null while it is private. Only for a
+  /// test taken on Apli.ai.
+  practiceSharedAt DateTime?
+
   createdById String
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
@@ -3439,6 +3612,11 @@ model AssessmentAssignment {
   dueAt   DateTime?
   status  AssessmentStatus @default(ASSIGNED)
   attempt Int              @default(1)
+
+  /// On a test taken on Apli.ai: when the clock started, and the answers -
+  /// saved as the student goes, so a dropped connection loses nothing.
+  startedAt DateTime?
+  answers   Json?
 
   /// What the student sent back: a reference number, a link, a score slip.
   /// Free text, because every external platform names its own differently.
@@ -3821,9 +3999,9 @@ model WorkSimulation {
   company Company              @relation(fields: [companyId], references: [id], onDelete: Cascade)
   tasks   WorkSimulationTask[]
   runs    WorkSimulationRun[]
+  opens   WorkSimulationOpen[]
 
   @@index([status, field])
-  opens WorkSimulationOpen[]
 }
 
 model WorkSimulationTask {
@@ -3918,16 +4096,16 @@ model WorkSimulationTaskDone {
 /// A student's word on a simulation they finished: stars, and a line or two
 /// for the next student. One per finished run.
 model WorkSimulationReview {
-  id        String   @id @default(cuid())
-  runId     String   @unique
+  id         String   @id @default(cuid())
+  runId      String   @unique
   /// 1 to 5.
-  stars     Int
-  comment   String?  @db.Text
+  stars      Int
+  comment    String?  @db.Text
   /// The student's own yes to this appearing on the home page, signed only
   /// with their course and year. Never assumed: off until they tick it.
-  onHomePage Boolean @default(false)
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  onHomePage Boolean  @default(false)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
 
   run WorkSimulationRun @relation(fields: [runId], references: [id], onDelete: Cascade)
 }
@@ -4024,29 +4202,29 @@ model InternshipOffer {
   runId       String?
   sentById    String
 
-  role      String    @db.VarChar(120)
+  role          String    @db.VarChar(120)
   /// What the intern will do, in the company's words.
-  about     String    @db.Text
+  about         String    @db.Text
   /// REMOTE, OFFICE or HYBRID.
-  workMode  String    @db.VarChar(10)
-  city      String?   @db.VarChar(80)
+  workMode      String    @db.VarChar(10)
+  city          String?   @db.VarChar(80)
   /// INTERNSHIP or JOB.
-  kind        String    @default("INTERNSHIP") @db.VarChar(12)
+  kind          String    @default("INTERNSHIP") @db.VarChar(12)
   /// Null for a job with no end date.
-  months      Int?
-  startsOn  DateTime? @db.Date
+  months        Int?
+  startsOn      DateTime? @db.Date
   /// Rupees a month; null when it is unpaid.
-  stipend   Int?
+  stipend       Int?
   /// A job paid by the year: everything in it, and the part paid whatever happens.
-  ctc       Int?
-  fixedCtc  Int?
+  ctc           Int?
+  fixedCtc      Int?
   /// What has to be true before they join, in the company's words.
-  conditions String? @db.VarChar(1000)
+  conditions    String?   @db.VarChar(1000)
   /// The application this offer answers. They move together.
   applicationId String?
-  respondBy DateTime  @db.Date
+  respondBy     DateTime  @db.Date
   /// When the company promised the student pays nothing to take it.
-  noFeeAt   DateTime
+  noFeeAt       DateTime
 
   status      InternshipOfferStatus @default(SENT)
   respondedAt DateTime?
@@ -4055,11 +4233,11 @@ model InternshipOffer {
   createdAt   DateTime              @default(now())
   updatedAt   DateTime              @updatedAt
 
-  company   Company            @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  candidate Candidate          @relation(fields: [candidateId], references: [id], onDelete: Cascade)
-  run       WorkSimulationRun? @relation(fields: [runId], references: [id], onDelete: SetNull)
-  application Application? @relation(fields: [applicationId], references: [id], onDelete: SetNull)
-  sentBy    User               @relation("OfferSender", fields: [sentById], references: [id], onDelete: Cascade)
+  company     Company            @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  candidate   Candidate          @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+  run         WorkSimulationRun? @relation(fields: [runId], references: [id], onDelete: SetNull)
+  application Application?       @relation(fields: [applicationId], references: [id], onDelete: SetNull)
+  sentBy      User               @relation("OfferSender", fields: [sentById], references: [id], onDelete: Cascade)
 
   @@index([candidateId, status])
   @@index([companyId, status])

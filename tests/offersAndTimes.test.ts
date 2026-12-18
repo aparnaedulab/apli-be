@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { db } from './setup.js';
 import { makeApplication, makeBatch, makeCollege, makeCompany, makeDrive, makeJob, makeRecruiter, makeStudent } from './factories.js';
 import { FULL_ACCESS } from '../src/modules/company/memberAccess.js';
-import { offerSchema, respondToOffer, sendOffer, withdrawOffer } from '../src/modules/companyApp/offers.js';
+import { extendOffers, offerSchema, respondToOffer, sendOffer, withdrawOffer } from '../src/modules/companyApp/offers.js';
 import { listInvitesForStudent, recordRoundFeedback, respondToInvite, scheduleRound, sendInterviewInvite } from '../src/modules/companyApp/interviewInvite.service.js';
 import { hiringToday } from '../src/modules/companyApp/students.js';
 
@@ -84,6 +84,32 @@ describe('a job offer', () => {
     await db.application.update({ where: { id: application.id }, data: { status: 'WITHDRAWN' } });
     await expect(sendOffer(company.id, recruiter.id, body())).rejects.toThrow('already closed');
     expect(await db.internshipOffer.count({ where: { candidateId: candidate.id } })).toBe(0);
+  });
+});
+
+describe('more time to answer, for several offers at once', () => {
+  it('moves a waiting offer later and tells the student; skips the rest and says why', async () => {
+    const { candidate, user, company, recruiter, body } = await setUp();
+    const [offer] = await sendOffer(company.id, recruiter.id, body());
+    const later = new Date(day(14));
+    const r = await extendOffers(company.id, [offer!.id], later);
+    expect(r.done).toBe(1);
+    expect((await db.internshipOffer.findUniqueOrThrow({ where: { id: offer!.id } })).respondBy.toISOString().slice(0, 10)).toBe(day(14));
+    const told = await db.notification.findMany({ where: { userId: user.id }, orderBy: { createdAt: 'asc' } });
+    expect(told.at(-1)!.title).toMatch(/More time to answer/);
+
+    // Not earlier, not past the joining date, not once answered.
+    expect((await extendOffers(company.id, [offer!.id], new Date(day(10)))).skipped[0]!.reason).toMatch(/already has that long/);
+    expect((await extendOffers(company.id, [offer!.id], new Date(day(60)))).skipped[0]!.reason).toMatch(/joining date/);
+    await respondToOffer(candidate.id, offer!.id, { decision: 'decline' }, user.id);
+    expect((await extendOffers(company.id, [offer!.id], new Date(day(20)))).skipped[0]!.reason).toMatch(/already answered/);
+  });
+
+  it('never reaches another company’s offers', async () => {
+    const { company, recruiter, body } = await setUp();
+    const [offer] = await sendOffer(company.id, recruiter.id, body());
+    const other = await makeCompany('Demo Other Co');
+    await expect(extendOffers(other.id, [offer!.id], new Date(day(14)))).rejects.toThrow('None of those offers are yours');
   });
 });
 

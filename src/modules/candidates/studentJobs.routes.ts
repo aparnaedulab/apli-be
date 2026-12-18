@@ -1,4 +1,6 @@
+import { isUniversityUnit, UNIT_SELECT } from '../../lib/universityUnit.js';
 import { roleCategoryOf } from '../jobs/roleCategory.js';
+import { companyReadiness, loadEvidence, measureAreas, readinessForJob } from '../practice/measured.js';
 import { Router } from 'express';
 import { ApplicationStatus, Prisma } from '@prisma/client';
 import { prisma } from '../../lib/prisma.js';
@@ -62,6 +64,12 @@ function offerCardOf(job: {
   };
 }
 
+/** "college", or "department" for a student of one of the university's own departments. */
+async function placeWord(candidateId: string) {
+  const c = await prisma.candidate.findUnique({ where: { id: candidateId }, select: { college: { select: UNIT_SELECT } } });
+  return isUniversityUnit(c?.college) ? 'department' : 'college';
+}
+
 export const studentJobsRouter = Router();
 
 studentJobsRouter.use(requireRole('CANDIDATE'));
@@ -95,6 +103,8 @@ const jobCard = {
   pwdSuitable: true,
   company: { select: { id: true, name: true, logoUrl: true } },
   _count: { select: { rounds: true, applications: true } },
+  // The kinds of round, for the student's readiness for this role.
+  rounds: { select: { type: true } },
   // What the role asks for, so a student can be told which of them they
   // already have rather than left to compare two lists by eye.
   skills: { select: { isRequired: true, skill: { select: { name: true } } } },
@@ -210,7 +220,7 @@ studentJobsRouter.get(
     const ctx = await loadCandidateContext(candidateId);
     const withOfferCard = await tenantHasModule(req.session.tenantId, 'trust.offerCard');
 
-    const [jobs, mine, mySkills] = await Promise.all([
+    const [jobs, mine, mySkills, saved, evidence] = await Promise.all([
       prisma.job.findMany({
         where: visibleJobWhere(ctx),
         orderBy: { deadline: 'asc' },
@@ -224,7 +234,12 @@ studentJobsRouter.get(
         where: { candidateId },
         select: { skill: { select: { name: true } } },
       }),
+      prisma.savedJob.findMany({ where: { candidateId }, select: { jobId: true } }),
+      loadEvidence(candidateId),
     ]);
+    // Measured once, then read against each role's rounds and skills.
+    const areas = measureAreas(evidence);
+    const savedIds = new Set(saved.map((s) => s.jobId));
 
     const appliedTo = new Map(mine.map((a) => [a.jobId, a.status]));
     // Matched case-insensitively: the catalogue is one list, but a skill
@@ -237,7 +252,7 @@ studentJobsRouter.get(
       canApply: ctx.isFrozen,
       blockedReason: ctx.isFrozen
         ? null
-        : 'Your college has not verified your profile yet, so you cannot apply.',
+        : `Your ${await placeWord(candidateId)} has not verified your profile yet, so you cannot apply.`,
       jobs: jobs.map((j) => ({
         id: j.id,
         title: j.title,
@@ -267,6 +282,7 @@ studentJobsRouter.get(
          */
         applicants: j._count.applications,
         applicationStatus: appliedTo.get(j.id) ?? null,
+        saved: savedIds.has(j.id),
         workMode: j.workMode,
         openings: j.openings,
         payPeriod: j.payPeriod,
@@ -274,6 +290,16 @@ studentJobsRouter.get(
         // Why it might suit them, which is a different question from whether
         // they are allowed to apply.
         match: matchFor(j, mine_),
+        // How ready they are for this role's rounds: a guide, never a gate.
+        readiness: companyReadiness(areas, {
+          jobId: j.id,
+          company: j.company.name,
+          role: j.title,
+          applied: appliedTo.has(j.id),
+          roundTypes: j.rounds.map((r) => r.type),
+          skills: j.skills.map((s) => s.skill.name),
+          mySkills: mine_,
+        }).score,
         // Only where the institution has the offer card: the fixed pay and
         // what it comes to each month, next to the headline.
         ...(withOfferCard
@@ -285,6 +311,36 @@ studentJobsRouter.get(
           : {}),
       })),
     });
+  }),
+);
+
+/**
+ * PUT /api/candidate/jobs/:id/save — keep a job to come back to.
+ * Only a job this student can see; saving twice is the same as once.
+ */
+studentJobsRouter.put(
+  '/:id/save',
+  asyncHandler(async (req, res) => {
+    const candidateId = requireCandidateId(req);
+    const ctx = await loadCandidateContext(candidateId);
+    const job = await prisma.job.findFirst({ where: { AND: [{ id: req.params.id }, visibleJobWhere(ctx)] }, select: { id: true } });
+    if (!job) throw notFound('This role is not available to you.');
+    await prisma.savedJob.upsert({
+      where: { candidateId_jobId: { candidateId, jobId: job.id } },
+      create: { candidateId, jobId: job.id },
+      update: {},
+    });
+    res.json({ saved: true });
+  }),
+);
+
+/** DELETE /api/candidate/jobs/:id/save — no longer saved. Works on a job that has since closed too. */
+studentJobsRouter.delete(
+  '/:id/save',
+  asyncHandler(async (req, res) => {
+    const candidateId = requireCandidateId(req);
+    await prisma.savedJob.deleteMany({ where: { candidateId, jobId: req.params.id } });
+    res.json({ saved: false });
   }),
 );
 
@@ -340,8 +396,15 @@ studentJobsRouter.get(
 
     const inProcess = application !== null && IN_PROCESS.has(application.status);
     const applicantCount = await prisma.application.count({ where: { jobId: job.id } });
+    const saved = (await prisma.savedJob.count({ where: { candidateId, jobId: job.id } })) > 0;
+    // How ready they are for this role's rounds: a guide shown before applying, never a gate.
+    const readiness = await readinessForJob(candidateId, job.id).catch((e) => {
+      console.error('Could not work out readiness for a job:', e);
+      return null;
+    });
 
     res.json({
+      readiness,
       job: {
         ...job,
         ...eligibilityOf(job),
@@ -349,6 +412,7 @@ studentJobsRouter.get(
         roundCount: job.rounds.length,
         postedAt: job.publishedAt,
         applicants: applicantCount,
+        saved,
         jobTypeLabel: label('EMPLOYMENT_TYPE', job.jobType),
         workModeLabel: label('WORK_MODE', job.workMode),
         rounds: job.rounds.map((r) => {

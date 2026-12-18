@@ -261,6 +261,46 @@ export async function withdrawOffer(companyId: string, id: string, userId: strin
   return companyOffers(companyId);
 }
 
+/**
+ * Gives several offers longer to be answered. Only offers still waiting move;
+ * a date can only be made later, and never past the joining date. Each
+ * student is told the new date. Anyone it does not fit is skipped and named.
+ */
+export async function extendOffers(companyId: string, ids: string[], respondBy: Date) {
+  if (respondBy < today()) throw badRequest('Give them until today or later.');
+  const company = await prisma.company.findUniqueOrThrow({ where: { id: companyId }, select: { name: true } });
+  const rows = await prisma.internshipOffer.findMany({
+    where: { id: { in: [...new Set(ids)] }, companyId },
+    select: { id: true, role: true, status: true, respondBy: true, startsOn: true, candidate: { select: { userId: true, user: { select: { fullName: true } } } } },
+  });
+  if (rows.length === 0) throw notFound('None of those offers are yours.');
+
+  let done = 0;
+  const skipped: { name: string; reason: string }[] = [];
+  for (const o of rows) {
+    const name = o.candidate.user.fullName;
+    if (o.status !== InternshipOfferStatus.SENT) { skipped.push({ name, reason: 'already answered or withdrawn' }); continue; }
+    if (lapsed(o)) { skipped.push({ name, reason: 'reply date already passed; make a new offer' }); continue; }
+    if (respondBy <= o.respondBy) { skipped.push({ name, reason: 'already has that long or longer' }); continue; }
+    if (o.startsOn && respondBy > o.startsOn) { skipped.push({ name, reason: 'that is after their joining date' }); continue; }
+    await prisma.$transaction([
+      prisma.internshipOffer.update({ where: { id: o.id }, data: { respondBy } }),
+      prisma.notification.create({
+        data: {
+          userId: o.candidate.userId,
+          type: 'internship-offer',
+          title: `More time to answer ${company.name}`,
+          body: `You can now answer the offer for ${o.role} until ${respondBy.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })}.`,
+          link: '/student/jobs?tab=offers',
+          payload: { offerId: o.id },
+        },
+      }),
+    ]);
+    done++;
+  }
+  return { offers: await companyOffers(companyId), done, skipped };
+}
+
 /* -------------------------------------------------------------------------- */
 /* The student                                                                 */
 /* -------------------------------------------------------------------------- */

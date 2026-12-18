@@ -2,13 +2,15 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { prisma } from '../../lib/prisma.js';
 import { badRequest, conflict, notFound } from '../../lib/errors.js';
-import { documentUpload } from '../../lib/upload.js';
+import { documentUpload, postMediaUpload } from '../../lib/upload.js';
 import { isAssetRef, removeAsset, saveTenantAsset } from '../tenants/assets.js';
 import { Prisma, RecordSource, ResumeSource } from '@prisma/client';
 import { asyncHandler } from '../../middleware/errorHandler.js';
 import { badgesFor } from './badges.js';
 import { requireCandidateId, requireRole } from '../../middleware/auth.js';
 import { renderResume, resumeBuildSchema } from './resume.js';
+import { fitFor, printed } from './resumeFit.js';
+import { loadCandidateContext, visibleJobWhere } from '../jobs/visibility.js';
 import {
   assertVerifiedUnchanged,
   MAX_PROJECT_LINKS,
@@ -505,6 +507,82 @@ candidateRouter.post(
     });
 
     res.status(201).json({ url, resume, profile: await useResume(candidateId, resume) });
+  }),
+);
+
+/**
+ * POST /api/candidate/resume/fit - how this version of the resume reads
+ * against one role: the role's skills and words it carries or misses, the
+ * entries that fit it best, and whether hiring software can read it. Only a
+ * role the student can see or has applied to. Nothing is stored.
+ */
+candidateRouter.post(
+  '/resume/fit',
+  asyncHandler(async (req, res) => {
+    const candidateId = requireCandidateId(req);
+    const { jobId, build } = z.object({ jobId: z.string().min(1), build: resumeBuildSchema }).parse(req.body);
+    const ctx = await loadCandidateContext(candidateId);
+    const job = await prisma.job.findFirst({
+      where: { id: jobId, OR: [visibleJobWhere(ctx), { applications: { some: { candidateId } } }] },
+      select: {
+        title: true,
+        description: true,
+        company: { select: { name: true } },
+        skills: { select: { isRequired: true, skill: { select: { name: true } } } },
+      },
+    });
+    if (!job) throw notFound('That role is not open to you.');
+    const profile = await loadProfile(candidateId);
+    res.json(
+      fitFor(
+        printed(profile, build),
+        {
+          title: job.title,
+          company: job.company.name,
+          description: job.description ?? '',
+          skills: job.skills.map((s) => ({ name: s.skill.name, required: s.isRequired })),
+        },
+        profile.skills.map((s) => s.skill.name),
+      ),
+    );
+  }),
+);
+
+/**
+ * POST /api/candidate/intro-video  (multipart: file, seconds)
+ *
+ * A recorded introduction of up to a minute, WebM or MP4. Optional, never a
+ * gate: companies the student applies to see it beside their profile.
+ * Recording again replaces it, and the old file goes.
+ */
+candidateRouter.post(
+  '/intro-video',
+  postMediaUpload.single('file'),
+  asyncHandler(async (req, res) => {
+    const candidateId = requireCandidateId(req);
+    if (!req.file) throw badRequest('Record your introduction first.');
+    // A little over the minute, for the recorder's own rounding.
+    const seconds = z.coerce.number().int().min(1).max(65, 'Keep it to a minute.').parse(req.body?.seconds);
+    const url = await saveTenantAsset('video', req.file.buffer);
+    const before = await prisma.candidate.findUniqueOrThrow({ where: { id: candidateId }, select: { introVideoUrl: true } });
+    await prisma.candidate.update({
+      where: { id: candidateId },
+      data: { introVideoUrl: url, introVideoSeconds: seconds, introVideoAt: new Date() },
+    });
+    if (before.introVideoUrl) await removeAsset(before.introVideoUrl).catch(() => undefined);
+    res.status(201).json({ profile: serialiseProfile(await loadProfile(candidateId)) });
+  }),
+);
+
+/** DELETE /api/candidate/intro-video - take it down, file and all. */
+candidateRouter.delete(
+  '/intro-video',
+  asyncHandler(async (req, res) => {
+    const candidateId = requireCandidateId(req);
+    const before = await prisma.candidate.findUniqueOrThrow({ where: { id: candidateId }, select: { introVideoUrl: true } });
+    await prisma.candidate.update({ where: { id: candidateId }, data: { introVideoUrl: null, introVideoSeconds: null, introVideoAt: null } });
+    if (before.introVideoUrl) await removeAsset(before.introVideoUrl).catch(() => undefined);
+    res.json({ profile: serialiseProfile(await loadProfile(candidateId)) });
   }),
 );
 

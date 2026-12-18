@@ -13,6 +13,8 @@ export interface AttemptRow {
   questionId: string;
   topic: string;
   section: string;
+  /** The question's level, 1 to 3; absent in older callers. */
+  difficulty?: number;
   correct: boolean;
   createdAt: Date;
 }

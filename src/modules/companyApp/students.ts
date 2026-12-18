@@ -137,6 +137,8 @@ export async function companyStudent(companyId: string, candidateId: string, acc
         graduationYear: true,
         otherCollege: true,
         resumeUrl: true,
+        introVideoUrl: true,
+        introVideoSeconds: true,
         college: { select: { name: true } },
         listing: { select: { name: true } },
         user: { select: { fullName: true, email: true } },
@@ -160,6 +162,8 @@ export async function companyStudent(companyId: string, candidateId: string, acc
       course: [c.course, c.specialisation].filter(Boolean).join(' · ') || null,
       batch: c.startYear && c.graduationYear ? `${c.startYear} – ${c.graduationYear}` : null,
       cgpa: marks && c.cgpa !== null ? Number(c.cgpa) : null,
+      // Their recorded introduction comes with an application, like their resume.
+      introVideo: applications.length > 0 && c.introVideoUrl ? { url: c.introVideoUrl, seconds: c.introVideoSeconds } : null,
     },
     applications: applications.map((a) => ({
       id: a.id,

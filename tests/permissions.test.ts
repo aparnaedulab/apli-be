@@ -273,6 +273,12 @@ const EXPECTED: Record<string, Record<string, Permission | 'open'>> = {
     'POST /:id/assign': 'application:advance',
     'GET /:id/assignments': 'application:read',
     'PATCH /assignments/:id': 'application:advance',
+    'GET /:id': 'application:read',
+    'PUT /:id': 'application:advance',
+    // Sharing a past test as practice is the same say over it as editing it.
+    'PUT /:id/practice': 'application:advance',
+    'DELETE /:id': 'application:advance',
+    'GET /assignments/:id/answers': 'application:read',
   },
 
   'campusCounsellingRouter': {
@@ -356,6 +362,12 @@ const EXPECTED: Record<string, Record<string, Permission | 'open'>> = {
   'applicationRouter': {
     'GET /': 'application:read',
     'GET /:id': 'application:read',
+    // A download of the company's own applicants; the audit trail records it.
+    'GET /export.xlsx': 'application:read',
+    'GET /report': 'application:read',
+    'GET /report.xlsx': 'application:read',
+    // One decision for many: each student is moved as the single buttons move them.
+    'POST /bulk': 'application:advance',
     'POST /:id/review': 'application:advance',
     'POST /:id/shortlist': 'application:advance',
     // Calling somebody to a round is what releases its date and place.

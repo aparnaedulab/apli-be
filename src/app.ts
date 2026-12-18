@@ -34,6 +34,7 @@ import { accessRouter } from './modules/roles/access.routes.js';
 import { companyRouter } from './modules/company/company.routes.js';
 import { jobRouter } from './modules/jobs/job.routes.js';
 import { studentJobsRouter } from './modules/candidates/studentJobs.routes.js';
+import { companyPrepRouter } from './modules/candidates/companyPrep.routes.js';
 import { applicationRouter } from './modules/applications/application.routes.js';
 import { feedRouter } from './modules/feed/feed.routes.js';
 import {
@@ -89,6 +90,9 @@ import { companyAppRouter, simulationCheckRouter } from './modules/companyApp/co
 import { signupReviewRouter } from './modules/company/signupReview.routes.js';
 import { interviewProcessRouter } from './modules/companyApp/interviewProcess.routes.js';
 import { interviewInviteRouter } from './modules/companyApp/interviewInvite.routes.js';
+import { groupDiscussionRouter } from './modules/companyApp/groupDiscussion.routes.js';
+import { companyCodePadRouter, studentCodePadRouter } from './modules/companyApp/codePad.routes.js';
+import { companyCallRouter, studentCallRouter } from './modules/companyApp/call.routes.js';
 import { studentInterviewInviteRouter } from './modules/companyApp/interviewInvite.student.routes.js';
 import { simulationReviewRouter, studentAppRouter } from './modules/studentApp/studentApp.routes.js';
 import { platformActivityRouter } from './modules/admin/platformActivity.routes.js';
@@ -112,13 +116,16 @@ export function createApp(): Express {
   const app = express();
 
   app.set('trust proxy', 1);
+  // Live video in interviews: the Jitsi server's embed script and its call frame, when one is set.
+  const jitsi = env.JITSI_DOMAIN ? [`https://${env.JITSI_DOMAIN}`] : [];
   app.use(
     helmet({
       contentSecurityPolicy: {
         directives: {
           ...helmet.contentSecurityPolicy.getDefaultDirectives(),
-          // A work simulation's intro video: only these two players, nothing else framed.
-          'frame-src': ["'self'", 'https://www.youtube-nocookie.com', 'https://player.vimeo.com'],
+          'script-src': ["'self'", ...jitsi],
+          // A work simulation's intro video: only these two players, and the interview call; nothing else framed.
+          'frame-src': ["'self'", 'https://www.youtube-nocookie.com', 'https://player.vimeo.com', ...jitsi],
         },
       },
     }),
@@ -296,6 +303,7 @@ export function createApp(): Express {
   api.use('/campus/mapping', campusMappingRouter);
   api.use('/campus', campusRouter);
   api.use('/candidate/jobs', studentJobsRouter);
+  api.use('/candidate/companies', companyPrepRouter);
   api.use('/candidate/assessments', candidateAssessmentRouter);
   api.use('/feed', feedRouter);
   api.use('/candidate/counselling', counsellingRouter);
@@ -306,6 +314,11 @@ export function createApp(): Express {
   api.use('/company/assessments', companyAssessmentRouter);
   api.use('/company/interview-processes', interviewProcessRouter);
   api.use('/company/interview-invites', interviewInviteRouter);
+  api.use('/company/group-discussions', groupDiscussionRouter);
+  api.use('/company/code-pads', companyCodePadRouter);
+  api.use('/candidate/code-pads', studentCodePadRouter);
+  api.use('/company/calls', companyCallRouter);
+  api.use('/candidate/calls', studentCallRouter);
   api.use('/candidate/interview-invites', studentInterviewInviteRouter);
   api.use('/company', companyRouter);
 

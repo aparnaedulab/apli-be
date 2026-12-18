@@ -1,3 +1,4 @@
+import { isUniversityUnit, UNIT_SELECT } from '../../lib/universityUnit.js';
 import type { Request } from 'express';
 import { TenantStatus, type Tenant } from '@prisma/client';
 import { prisma } from '../../lib/prisma.js';
@@ -125,9 +126,16 @@ export async function describeSession(req: Request, user: ScopedUser): Promise<S
     ? await prisma.tenant.findUnique({ where: { id: tenantId }, select: SUMMARY_SELECT })
     : null;
 
+  // A student of one of the university's own departments reads "your department", not "your college".
+  const inUniversityUnit =
+    user.role === 'CANDIDATE'
+      ? isUniversityUnit((await prisma.candidate.findUnique({ where: { userId: user.id }, select: { college: { select: UNIT_SELECT } } }))?.college)
+      : undefined;
+
   return {
     user: {
       ...base,
+      ...(inUniversityUnit !== undefined ? { inUniversityUnit } : {}),
       tenantId: tenant?.id,
       isPlatform: req.session.isPlatform === true,
       isContentAuthor: req.session.isContentAuthor === true,

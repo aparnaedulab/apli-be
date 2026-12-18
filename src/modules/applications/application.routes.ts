@@ -8,6 +8,10 @@ import { requireCompanyId, requireRole } from '../../middleware/auth.js';
 import { transition } from './state.js';
 import { can, hasPermission } from '../roles/can.js';
 import { linksOf } from '../candidates/candidate.service.js';
+import { isUniversityUnit, UNIT_SELECT } from '../../lib/universityUnit.js';
+import { sendInterviewInvite } from '../companyApp/interviewInvite.service.js';
+import ExcelJS from 'exceljs';
+import { hiringReport, reportWorkbook } from './report.js';
 
 export const applicationRouter = Router();
 
@@ -30,6 +34,27 @@ const feedbackSchema = z.object({
   feedback: z.string().trim().max(2000).optional().or(z.literal('')),
   note: z.string().trim().max(500).optional().or(z.literal('')),
 });
+
+type Owned = Awaited<ReturnType<typeof ownedApplication>>;
+
+/** Picked out of the pile. Straight from new: opened and picked in one act, so the student hears the good news once. */
+async function shortlistOne(app: Owned, actorId: string, note?: string) {
+  if (app.status === S.APPLIED) {
+    await transition({ applicationId: app.id, to: S.UNDER_REVIEW, actorId, quiet: true });
+  }
+  return transition({ applicationId: app.id, to: S.SHORTLISTED, actorId, note: note || undefined });
+}
+
+/** Not taken further. The round they were in, if any, is recorded as not passed. */
+async function rejectOne(app: Owned, actorId: string, body: { feedback?: string; note?: string }) {
+  if (app.currentRoundId) {
+    await prisma.roundResult.updateMany({
+      where: { applicationId: app.id, roundId: app.currentRoundId },
+      data: { outcome: RoundOutcome.FAILED, feedback: body.feedback || null, evaluatedById: actorId, evaluatedAt: new Date() },
+    });
+  }
+  return transition({ applicationId: app.id, to: S.REJECTED, actorId, note: body.note || undefined });
+}
 
 /** GET /api/company/applications?jobId=&status= */
 applicationRouter.get(
@@ -76,9 +101,11 @@ applicationRouter.get(
             course: true,
             specialisation: true,
             resumeUrl: true,
+            city: true,
+            graduationYear: true,
             user: { select: { fullName: true, email: true } },
-            skills: { select: { skillId: true } },
-            college: { select: { id: true, name: true } },
+            skills: { select: { skillId: true, skill: { select: { name: true } } } },
+            college: { select: { id: true, name: true, ...UNIT_SELECT } },
             batchMemberships: {
               select: {
                 rollNo: true,
@@ -174,6 +201,11 @@ applicationRouter.get(
            the queue could not tell them apart at all. */
         collegeId: a.candidate.college?.id ?? null,
         collegeName: a.candidate.college?.name ?? null,
+        /** One of the university's own departments rather than an affiliated college. */
+        universityUnit: isUniversityUnit(a.candidate.college),
+        graduationYear: a.candidate.graduationYear ?? null,
+        city: a.candidate.city ?? null,
+        skills: a.candidate.skills.map((s) => s.skill.name).sort((x, y) => x.localeCompare(y)),
 
         beatsPreferred,
         skillsAsked: asked.length,
@@ -201,6 +233,201 @@ applicationRouter.get(
     });
 
     res.json({ applications: sorted });
+  }),
+);
+
+/** Who can be moved by which bulk action: the rest are skipped and named, never failed silently. */
+const SHORTLISTABLE: S[] = [S.APPLIED, S.UNDER_REVIEW, S.WAITLISTED];
+const REJECTABLE: S[] = [S.APPLIED, S.UNDER_REVIEW, S.SHORTLISTED, S.IN_ROUND, S.WAITLISTED];
+
+/**
+ * POST /api/company/applications/bulk
+ *
+ * One decision for many applicants of one job: shortlist, not shortlisted, or
+ * invite to interview. Each student is moved exactly as the one-at-a-time
+ * buttons move them, and told the same way. Anyone the action does not fit
+ * (already offered, already turned down, already invited) is skipped and
+ * named in the answer, so the recruiter sees what happened to every one.
+ */
+applicationRouter.post(
+  '/bulk',
+  can('application:advance'),
+  asyncHandler(async (req, res) => {
+    const companyId = requireCompanyId(req);
+    const actorId = req.session.userId!;
+    const body = z
+      .object({
+        jobId: z.string().min(1),
+        ids: z.array(z.string().min(1)).min(1, 'Choose at least one applicant.').max(500),
+        action: z.enum(['shortlist', 'reject', 'interview']),
+        note: z.string().trim().max(500).optional().or(z.literal('')),
+        message: z.string().trim().max(1000).optional().or(z.literal('')),
+        startsAt: z.coerce.date().optional(),
+      })
+      .parse(req.body);
+
+    const job = await prisma.job.findFirst({ where: { id: body.jobId, companyId }, select: { id: true, title: true } });
+    if (!job) throw notFound('No such job.');
+
+    // Only this company's applicants for this job, whatever was posted.
+    const apps = await prisma.application.findMany({
+      where: { id: { in: [...new Set(body.ids)] }, jobId: job.id },
+      include: {
+        job: { select: { id: true, title: true, rounds: { orderBy: { order: 'asc' } } } },
+        candidate: { select: { user: { select: { fullName: true } } } },
+      },
+    });
+    if (apps.length === 0) throw badRequest('None of those applicants applied for this job.');
+
+    const done: string[] = [];
+    const skipped: { name: string; reason: string }[] = [];
+
+    // One at a time, in order: each move notifies a student, and a failure
+    // halfway must leave the ones before it moved and the rest untouched.
+    for (const app of apps) {
+      const name = app.candidate.user.fullName;
+      try {
+        if (body.action === 'shortlist') {
+          if (!SHORTLISTABLE.includes(app.status)) { skipped.push({ name, reason: 'already past shortlisting' }); continue; }
+          await shortlistOne(app, actorId, body.note || undefined);
+        } else if (body.action === 'reject') {
+          if (!REJECTABLE.includes(app.status)) { skipped.push({ name, reason: 'already decided' }); continue; }
+          await rejectOne(app, actorId, { note: body.note || undefined });
+        } else {
+          if (!SHORTLISTABLE.includes(app.status) && app.status !== S.SHORTLISTED) {
+            skipped.push({ name, reason: 'already in interviews or decided' });
+            continue;
+          }
+          await sendInterviewInvite(companyId, actorId, {
+            candidateId: app.candidateId,
+            jobId: job.id,
+            role: job.title,
+            startsAt: body.startsAt,
+            message: body.message || undefined,
+          });
+          // Inviting somebody to interview is shortlisting them.
+          if (app.status !== S.SHORTLISTED) await shortlistOne(app, actorId);
+        }
+        done.push(name);
+      } catch (e) {
+        skipped.push({ name, reason: e instanceof Error ? e.message : 'could not be moved' });
+      }
+    }
+
+    res.json({ done: done.length, names: done, skipped });
+  }),
+);
+
+/**
+ * GET /api/company/applications/export.xlsx?jobId=&ids=a,b,c
+ *
+ * The chosen applicants of one job as a spreadsheet: only this company's own
+ * applicants, only what the applicants list already shows. The audit trail
+ * records every download.
+ */
+applicationRouter.get(
+  '/export.xlsx',
+  can('application:read'),
+  asyncHandler(async (req, res) => {
+    const companyId = requireCompanyId(req);
+    const q = z.object({ jobId: z.string().min(1), ids: z.string().max(20000).optional() }).parse(req.query);
+    const ids = q.ids ? q.ids.split(',').filter(Boolean).slice(0, 2000) : undefined;
+
+    const job = await prisma.job.findFirst({ where: { id: q.jobId, companyId }, select: { id: true, title: true } });
+    if (!job) throw notFound('No such job.');
+
+    const apps = await prisma.application.findMany({
+      where: { jobId: job.id, ...(ids ? { id: { in: ids } } : {}) },
+      orderBy: { appliedAt: 'asc' },
+      include: {
+        currentRound: { select: { name: true } },
+        candidate: {
+          select: {
+            cgpa: true, degreePct: true, course: true, specialisation: true, graduationYear: true, city: true,
+            user: { select: { fullName: true, email: true } },
+            college: { select: { name: true } },
+            skills: { select: { skill: { select: { name: true } } } },
+          },
+        },
+      },
+    });
+
+    const wb = new ExcelJS.Workbook();
+    const sheet = wb.addWorksheet('Applicants', { views: [{ state: 'frozen', ySplit: 1 }] });
+    sheet.columns = [
+      { header: 'Name', key: 'name', width: 26 },
+      { header: 'Email', key: 'email', width: 30 },
+      { header: 'College or department', key: 'college', width: 34 },
+      { header: 'Course', key: 'course', width: 22 },
+      { header: 'Graduating', key: 'year', width: 11 },
+      { header: 'CGPA', key: 'cgpa', width: 8 },
+      { header: 'Degree %', key: 'pct', width: 10 },
+      { header: 'City', key: 'city', width: 16 },
+      { header: 'Skills', key: 'skills', width: 40 },
+      { header: 'Stage', key: 'stage', width: 16 },
+      { header: 'Round', key: 'round', width: 20 },
+      { header: 'Applied on', key: 'applied', width: 14 },
+    ];
+    sheet.getRow(1).font = { bold: true };
+    for (const a of apps) {
+      const c = a.candidate;
+      sheet.addRow({
+        name: c.user.fullName,
+        email: c.user.email,
+        college: c.college?.name ?? '',
+        course: [c.course, c.specialisation].filter(Boolean).join(' '),
+        year: c.graduationYear ?? '',
+        cgpa: c.cgpa === null ? '' : Number(c.cgpa),
+        pct: c.degreePct === null ? '' : Number(c.degreePct),
+        city: c.city ?? '',
+        skills: c.skills.map((s) => s.skill.name).join(', '),
+        stage: a.status.replace(/_/g, ' ').toLowerCase(),
+        round: a.currentRound?.name ?? '',
+        applied: a.appliedAt,
+      });
+    }
+    sheet.getColumn('applied').numFmt = 'dd mmm yyyy';
+
+    const safe = job.title.replace(/[^\w -]+/g, '').trim().slice(0, 60) || 'job';
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="Applicants - ${safe}.xlsx"`);
+    res.send(Buffer.from(await wb.xlsx.writeBuffer()));
+  }),
+);
+
+const reportQuery = z.object({
+  days: z.enum(['30', '90', '365']).optional(),
+  jobId: z.string().min(1).max(40).optional(),
+});
+
+/**
+ * GET /api/company/applications/report?days=30|90|365&jobId=
+ *
+ * How this company's hiring is going: the stages, the times, the offers, and
+ * where applicants come from. Counts only, from its own applications.
+ */
+applicationRouter.get(
+  '/report',
+  can('application:read'),
+  asyncHandler(async (req, res) => {
+    const companyId = requireCompanyId(req);
+    const q = reportQuery.parse(req.query);
+    res.json(await hiringReport(companyId, { sinceDays: q.days ? Number(q.days) : undefined, jobId: q.jobId }));
+  }),
+);
+
+/** GET /api/company/applications/report.xlsx: the same report as a workbook. The audit trail records it. */
+applicationRouter.get(
+  '/report.xlsx',
+  can('application:read'),
+  asyncHandler(async (req, res) => {
+    const companyId = requireCompanyId(req);
+    const q = reportQuery.parse(req.query);
+    const company = await prisma.company.findUnique({ where: { id: companyId }, select: { name: true } });
+    const report = await hiringReport(companyId, { sinceDays: q.days ? Number(q.days) : undefined, jobId: q.jobId });
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', 'attachment; filename="Hiring report.xlsx"');
+    res.send(await reportWorkbook(report, company?.name ?? 'Your company'));
   }),
 );
 
@@ -276,6 +503,8 @@ applicationRouter.get(
           // As sent with this application; their current one for rows that
           // predate it being recorded.
           resumeUrl: application.resumeUrl ?? c.resumeUrl,
+          // Their optional recorded introduction, which comes with applying.
+          introVideo: c.introVideoUrl ? { url: c.introVideoUrl, seconds: c.introVideoSeconds } : null,
 
           /*
            * The whole academic record, not the three columns the list
@@ -350,19 +579,7 @@ applicationRouter.post(
     const companyId = requireCompanyId(req);
     const app = await ownedApplication(companyId, req.params.id!);
     const body = feedbackSchema.parse(req.body);
-
-    // Straight from new: opened and picked in one act, so the student hears the good news once.
-    if (app.status === S.APPLIED) {
-      await transition({ applicationId: app.id, to: S.UNDER_REVIEW, actorId: req.session.userId!, quiet: true });
-    }
-    res.json(
-      await transition({
-        applicationId: app.id,
-        to: S.SHORTLISTED,
-        actorId: req.session.userId!,
-        note: body.note || undefined,
-      }),
-    );
+    res.json(await shortlistOne(app, req.session.userId!, body.note));
   }),
 );
 
@@ -524,27 +741,7 @@ applicationRouter.post(
     const companyId = requireCompanyId(req);
     const app = await ownedApplication(companyId, req.params.id!);
     const body = feedbackSchema.parse(req.body);
-
-    if (app.currentRoundId) {
-      await prisma.roundResult.updateMany({
-        where: { applicationId: app.id, roundId: app.currentRoundId },
-        data: {
-          outcome: RoundOutcome.FAILED,
-          feedback: body.feedback || null,
-          evaluatedById: req.session.userId!,
-          evaluatedAt: new Date(),
-        },
-      });
-    }
-
-    res.json(
-      await transition({
-        applicationId: app.id,
-        to: S.REJECTED,
-        actorId: req.session.userId!,
-        note: body.note || undefined,
-      }),
-    );
+    res.json(await rejectOne(app, req.session.userId!, body));
   }),
 );
 
