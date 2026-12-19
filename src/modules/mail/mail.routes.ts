@@ -1,6 +1,8 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { asyncHandler } from '../../middleware/errorHandler.js';
+import { requireRole } from '../../middleware/auth.js';
+import { requirePlatform } from '../tenants/tenant.context.js';
 import { mailFrom, mailIsConfigured, mailTransportName, sendMail } from '../../lib/mailer.js';
 import { attachmentsAreConfigured } from '../../lib/mailSns.js';
 import { leaveNotApproved } from './mail.templates.js';
@@ -15,12 +17,10 @@ import { leaveNotApproved } from './mail.templates.js';
  * makes it the one route on the portal that would happily relay anything for
  * anybody.
  *
- * These routes are deliberately OPEN - no session, no role - so they can be
- * driven straight from Postman. That means anything able to reach this API can
- * send mail through this server. It is a testing arrangement for a VM that is
- * not on the public internet; see the note beside the entries in
- * PUBLIC_ROUTES in middleware/auth.ts, and put `requireRole('ADMIN')` back on
- * each route before this deployment is reachable from outside.
+ * Platform admins only. The caller chooses the recipient, the sender and the
+ * words, so anyone else holding this route could send mail as the portal to
+ * anybody. To check mail settings from Postman, sign in as a platform admin
+ * first and send the session cookie with the request.
  *
  * `from` may be set per request, for messages sent on behalf of a department
  * rather than the portal - HR writing to a colleague, say. Left out it is
@@ -29,6 +29,7 @@ import { leaveNotApproved } from './mail.templates.js';
  * server rather than delivered.
  */
 export const mailRouter = Router();
+mailRouter.use(requireRole('ADMIN'), requirePlatform);
 
 /**
  * GET /api/mail/status - can this deployment send at all, and as whom.

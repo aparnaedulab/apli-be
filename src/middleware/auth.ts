@@ -59,15 +59,6 @@ const PUBLIC_ROUTES: ReadonlyArray<RegExp> = [
   // What the home page shows: live simulations, their companies, reviews students chose to share.
   /^\/public\/landing$/,
 
-  // Mail, open on purpose so it can be driven from Postman without a session.
-  // This makes anything that can reach the API able to send mail through this
-  // server, as any sender the relay will accept. It is here for testing on a
-  // VM that is not on the public internet - put the role guard back before
-  // this deployment is reachable from outside.
-  /^\/mail\/status$/,
-  /^\/mail\/send$/,
-  /^\/mail\/templates\/[^/]+$/,
-  /^\/mail\/templates\/[^/]+\/preview$/,
 ];
 
 function isPublic(path: string): boolean {

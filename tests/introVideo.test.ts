@@ -32,7 +32,8 @@ async function serve(session: Record<string, unknown>) {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     return { status: res.status, body: (await res.json()) as any };
   };
-  const remove = async () => (await fetch(`http://127.0.0.1:${port}/candidate/intro-video`, { method: 'DELETE' })).json();
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const remove = async () => (await (await fetch(`http://127.0.0.1:${port}/candidate/intro-video`, { method: 'DELETE' })).json()) as any;
   return { send, remove, close: () => server.close() };
 }
 
