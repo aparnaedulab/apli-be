@@ -533,6 +533,11 @@ describe('endpoints that do more than their name says', () => {
     expect(source).toContain("!mine && !(await hasPermission(req, 'feed:moderate'))");
   });
 
+  it('needs mail:send for every part of emailing a chosen list', async () => {
+    const source = await readSource('mail/campaign.ts');
+    expect(source).toContain("mailOutRouter.use(requireRole('ADMIN'), can('mail:send'));");
+  });
+
   it('needs grievance:handle for the college and university grievance desks', async () => {
     const source = await readSource('grievances/grievance.routes.ts');
     // On each desk's router, so no route added later can forget it.
@@ -585,7 +590,7 @@ describe('the routes a student reaches', () => {
 });
 
 /** Capabilities a handler checks for itself. Each one is proved above. */
-const CHECKED_IN_HANDLER = ['offer:make', 'feed:moderate', 'internship:mentor', 'grievance:handle'];
+const CHECKED_IN_HANDLER = ['offer:make', 'feed:moderate', 'internship:mentor', 'grievance:handle', 'mail:send'];
 
 describe('the permissions the endpoints actually ask for', () => {
   it('all exist in the catalogue', () => {

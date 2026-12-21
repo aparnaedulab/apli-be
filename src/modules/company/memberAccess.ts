@@ -194,6 +194,8 @@ const RULES: Rule[] = [
   { path: /^\/company\/group-discussions(\/|$)/, read: ['interviews'] },
   { path: /^\/company\/code-pads(\/|$)/, read: ['interviews'] },
   { path: /^\/company\/calls(\/|$)/, read: ['interviews'] },
+  // Talks and Q&A for students speak for the company, like its page.
+  { path: /^\/company\/live-sessions(\/|$)/, read: ['page', 'jobs'], write: ['page'] },
   { path: /^\/company\/team(\/|$)/, read: ['team'] },
   { path: /^\/company\/(profile|uploads|registration-change|posts)(\/|$)/, read: ['page'] },
   { path: /^\/showcase\/mine(\/|$)/, read: ['page'] },

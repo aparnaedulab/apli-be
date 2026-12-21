@@ -100,6 +100,8 @@ export const PERMISSIONS = {
   'account:suspend': 'Deactivate any account',
 
   /* --- the platform -------------------------------------------------------- */
+  /** Outward-facing: real mail to many people at once. */
+  'mail:send': 'Email a chosen list of people',
   'settings:write': 'Change platform settings',
   'audit:read': 'Read the audit trail',
 } as const;
@@ -136,6 +138,9 @@ const CAMPUS: Permission[] = [
   'team:manage',
   'internship:mentor',
   'grievance:handle',
+  // A college's own tests for its batches, seen only by its students.
+  'mocktest:write',
+  'mocktest:publish',
 ];
 
 const COMPANY: Permission[] = [
@@ -153,6 +158,7 @@ const COMPANY: Permission[] = [
 ];
 
 const ADMIN: Permission[] = [
+  'mail:send',
   'college:read',
   'college:write',
   'college:archive',
@@ -415,6 +421,7 @@ export const SYSTEM_ROLES: SystemRole[] = [
       'mocktest:write',
       'mocktest:publish',
       'grievance:handle',
+      'mail:send',
     ],
   },
   {

@@ -1,4 +1,4 @@
-import { Router } from 'express';
+import { Router, type Request } from 'express';
 import { z } from 'zod';
 import { InviteKind, RoleScope } from '@prisma/client';
 import { prisma } from '../../lib/prisma.js';
@@ -20,7 +20,10 @@ campusTeamRouter.use(requireRole('CAMPUS'));
  * does the placement work but cannot create further logins - otherwise the
  * college's account list could grow without the officer knowing.
  */
-async function collegeOf(userId: string): Promise<string> {
+async function collegeOf(req: Request): Promise<string> {
+  // A university admin inside one of its own departments manages that department's team.
+  if (req.session.actingUnit) return req.session.actingUnit.collegeId;
+  const userId = req.session.userId!;
   const member = await prisma.campusMember.findUnique({ where: { userId } });
   if (!member) throw forbidden('This account is not linked to a college.');
   return member.collegeId;
@@ -120,7 +123,7 @@ campusTeamRouter.post(
   '/invites',
   can('team:manage'),
   asyncHandler(async (req, res) => {
-    const collegeId = await collegeOf(req.session.userId!);
+    const collegeId = await collegeOf(req);
     const data = inviteSchema.parse(req.body);
 
     const role = await usableCampusRole(data.roleId);
@@ -152,7 +155,7 @@ campusTeamRouter.delete(
   '/invites/:id',
   can('team:manage'),
   asyncHandler(async (req, res) => {
-    const collegeId = await collegeOf(req.session.userId!);
+    const collegeId = await collegeOf(req);
 
     const result = await prisma.invite.updateMany({
       where: { id: req.params.id, collegeId, acceptedAt: null, revokedAt: null },
@@ -169,7 +172,7 @@ campusTeamRouter.patch(
   '/:memberId',
   can('team:manage'),
   asyncHandler(async (req, res) => {
-    const collegeId = await collegeOf(req.session.userId!);
+    const collegeId = await collegeOf(req);
     const { roleId } = z.object({ roleId: z.string().trim().min(1) }).parse(req.body);
 
     const member = await prisma.campusMember.findFirst({
@@ -208,7 +211,7 @@ campusTeamRouter.delete(
   '/:memberId',
   can('team:manage'),
   asyncHandler(async (req, res) => {
-    const collegeId = await collegeOf(req.session.userId!);
+    const collegeId = await collegeOf(req);
 
     const member = await prisma.campusMember.findFirst({
       where: { id: req.params.memberId, collegeId },

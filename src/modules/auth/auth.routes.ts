@@ -10,6 +10,7 @@ import { describeSession, openSession } from '../tenants/tenant.session.js';
 import { acceptInvite, previewInvite } from '../invites/invite.service.js';
 import { joinBatchByCode, previewJoinCode } from '../campus/campus.service.js';
 import { prisma } from '../../lib/prisma.js';
+import { checkCode, MAX_TRIES, PENDING_MS } from './twoFactor.js';
 import { companyRegistrationSchema } from '../company/company.schemas.js';
 import { registerCompany } from '../company/registration.service.js';
 import { getRules, publicRules } from '../company/registrationRules.js';
@@ -69,9 +70,46 @@ authRouter.post(
     // sign-in cannot be reused afterwards.
     await regenerateSession(req);
 
+    // With two-factor on, the password only opens the code step.
+    if (user.totpEnabledAt) {
+      req.session.pending2fa = { userId: user.id, at: Date.now(), tries: 0 };
+      await saveSession(req);
+      res.json({ twoFactor: true });
+      return;
+    }
+
     await openSession(req, user);
     await saveSession(req);
 
+    res.json(await describeSession(req, user));
+  }),
+);
+
+/**
+ * POST /api/auth/login/code { code }
+ * The second step for an account with two-factor on: a code from the app, or
+ * a recovery code. Five tries within five minutes of the password.
+ */
+authRouter.post(
+  '/login/code',
+  loginLimiter,
+  asyncHandler(async (req, res) => {
+    const pending = req.session.pending2fa;
+    if (!pending || Date.now() - pending.at > PENDING_MS || pending.tries >= MAX_TRIES) {
+      delete req.session.pending2fa;
+      await saveSession(req);
+      throw unauthorized('Sign in with your password again.');
+    }
+    const { code } = z.object({ code: z.string().trim().min(6, 'Enter the code.').max(20) }).parse(req.body);
+    if (!(await checkCode(pending.userId, code))) {
+      pending.tries += 1;
+      await saveSession(req);
+      throw unauthorized(pending.tries >= MAX_TRIES ? 'Too many wrong codes. Sign in with your password again.' : 'That code does not match. Try the newest one from your app.');
+    }
+    const user = await getActiveUser(pending.userId);
+    await regenerateSession(req);
+    await openSession(req, user);
+    await saveSession(req);
     res.json(await describeSession(req, user));
   }),
 );

@@ -140,6 +140,15 @@ model User {
   role        Role
   isActive    Boolean   @default(true)
   lastLoginAt DateTime?
+  /// Two-factor sign-in with an authenticator app, if the person turned it on.
+  /// The secret is encrypted (lib/totp.ts); set but not enabled while they are
+  /// still setting it up.
+  totpSecret    String?   @db.Text
+  totpEnabledAt DateTime?
+  /// The last time step a code was used for, so no code works twice.
+  totpLastStep  Int?
+  /// Hashes of the one-time recovery codes left.
+  totpRecovery  Json?
   /// The language the person reads the portal in: en, hi or mr.
   locale      String?
   createdAt   DateTime  @default(now())
@@ -177,6 +186,9 @@ model User {
 
   mentoredInternships   Internship[]           @relation("InternshipFacultyMentor")
   grievancesRaised      Grievance[]            @relation("GrievanceRaiser")
+  ticketsRaised         SupportTicket[]        @relation("TicketRaiser")
+  ticketsTaken          SupportTicket[]        @relation("TicketTaker")
+  ticketMessages        SupportMessage[]
   grievanceMessages     GrievanceMessage[]     @relation("GrievanceAuthor")
   internshipEvaluations InternshipEvaluation[] @relation("InternshipEvaluator")
   testSchedulesSet      TestSchedule[]         @relation("TestScheduleAuthor")
@@ -510,6 +522,19 @@ model College {
   naacGrade String?
 
   isVerified Boolean  @default(false)
+
+  /// The college's own branded sign-in page, /c/<portalSlug>, set up by its
+  /// placement officer. Nothing shows there until portalLive.
+  portalSlug   String? @unique @db.VarChar(40)
+  portalLive   Boolean @default(false)
+  logoUrl      String? @db.VarChar(500)
+  /// Falls back to the university's colour.
+  brandColor   String? @db.VarChar(7)
+  tagline      String? @db.VarChar(160)
+  supportEmail String? @db.VarChar(160)
+  supportPhone String? @db.VarChar(24)
+  officeHours  String? @db.VarChar(120)
+
   createdAt  DateTime @default(now())
   updatedAt  DateTime @updatedAt
 
@@ -527,6 +552,7 @@ model College {
   programs       CollegeProgram[]
   programAliases ProgramAlias[]
   grievances     Grievance[]
+  tests          BaselineTest[]       @relation("CollegeTests")
 
   @@index([tenantId])
   @@index([city])
@@ -999,6 +1025,8 @@ model Candidate {
   introVideoUrl     String?
   introVideoSeconds Int?
   introVideoAt      DateTime?
+  /// How many days a week they mean to practise; their own goal, never shown to anyone else.
+  practiceGoalDays  Int?
 
   /// What the student chose the last time they built a resume here.
   ///
@@ -1152,6 +1180,7 @@ model Candidate {
   simulationOpens    WorkSimulationOpen[]
   savedJobs          SavedJob[]
   prepPlan           PrepPlan?
+  liveSeats          LiveSessionSeat[]
 
   @@index([collegeId])
   @@index([collegeProgramId])
@@ -2159,20 +2188,23 @@ model InterviewVideoAnswer {
 /// One person's time in an interview's video call: from joining to leaving.
 /// A new row each time they join, so a dropped call shows as two.
 model CallVisit {
-  id           String    @id @default(cuid())
-  inviteId     String?
-  discussionId String?
-  roundOrder   Int
-  userId       String
+  id            String    @id @default(cuid())
+  inviteId      String?
+  discussionId  String?
+  /// A live session's call: a talk, workshop or Q&A.
+  liveSessionId String?
+  roundOrder    Int
+  userId        String
   /// COMPANY or STUDENT
-  side         String    @db.VarChar(10)
-  joinedAt     DateTime  @default(now())
+  side          String    @db.VarChar(10)
+  joinedAt      DateTime  @default(now())
   /// Last sign of life while in the call; leaving sets it one last time.
-  seenAt       DateTime  @default(now())
-  leftAt       DateTime?
+  seenAt        DateTime  @default(now())
+  leftAt        DateTime?
 
-  invite     InterviewInvite? @relation(fields: [inviteId], references: [id], onDelete: Cascade)
-  discussion GroupDiscussion? @relation(fields: [discussionId], references: [id], onDelete: Cascade)
+  invite      InterviewInvite? @relation(fields: [inviteId], references: [id], onDelete: Cascade)
+  discussion  GroupDiscussion? @relation(fields: [discussionId], references: [id], onDelete: Cascade)
+  liveSession LiveSession?     @relation(fields: [liveSessionId], references: [id], onDelete: Cascade)
 
   @@index([inviteId, roundOrder])
   @@index([discussionId])
@@ -2613,6 +2645,14 @@ model Internship {
   /// When the college marked the credits as sent to the student's ABC account.
   abcSubmittedAt DateTime?
 
+  /// The completion letter the college issued: its check code (shown on the
+  /// public check page), when, by whom, and a SHA-256 of what it says, so a
+  /// letter changed after issue no longer matches.
+  letterCode       String?   @unique @db.VarChar(20)
+  letterIssuedAt   DateTime?
+  letterIssuedById String?
+  letterHash       String?   @db.VarChar(64)
+
   /// The college's own faculty mentor: a college login, assigned by the placement cell.
   /// Separate from the mentor at the organisation above, who evaluates through a link.
   facultyMentorId String?
@@ -2780,6 +2820,9 @@ model BaselineTest {
   /// Whose library the test is in. Null: the platform's, seen by every
   /// student. An institution: seen only by that institution's students.
   tenantId    String?
+  /// A college's own test: seen only by that college's students. Its
+  /// tenantId is the college's institution.
+  collegeId   String?
   /// Who wrote it. Kept when they leave, so the list still says who.
   createdById String?
   /// An author who cannot publish asked for it to be published. Cleared on publishing.
@@ -2789,6 +2832,7 @@ model BaselineTest {
   updatedAt DateTime @updatedAt
 
   tenant       Tenant?            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  college      College?           @relation("CollegeTests", fields: [collegeId], references: [id], onDelete: Cascade)
   createdBy    User?              @relation("BaselineTestAuthor", fields: [createdById], references: [id], onDelete: SetNull)
   questions    BaselineQuestion[]
   attempts     BaselineAttempt[]
@@ -2798,6 +2842,7 @@ model BaselineTest {
   @@index([isActive])
   @@index([kind, isActive])
   @@index([tenantId])
+  @@index([collegeId])
   @@index([createdById])
 }
 
@@ -4104,10 +4149,24 @@ model WorkSimulationReview {
   /// The student's own yes to this appearing on the home page, signed only
   /// with their course and year. Never assumed: off until they tick it.
   onHomePage Boolean  @default(false)
+  /// The platform team's check before it reaches the home page. A student
+  /// changing their words sends it back to PENDING.
+  homeStatus    HomeReviewStatus @default(PENDING)
+  homeDecidedAt DateTime?
+  homeDecidedBy String?
   createdAt  DateTime @default(now())
   updatedAt  DateTime @updatedAt
 
   run WorkSimulationRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+
+  @@index([onHomePage, homeStatus])
+}
+
+/// Whether a review a student offered for the home page may appear there.
+enum HomeReviewStatus {
+  PENDING
+  APPROVED
+  HIDDEN
 }
 
 /// A student's answers to one quick check in a task, marked by the server.
@@ -4532,6 +4591,8 @@ model TestSchedule {
   opensAt     DateTime
   closesAt    DateTime
   note        String?  @db.VarChar(500)
+  /// Set by this college's placement cell; null when the university set it.
+  collegeId   String?
   createdById String?
   createdAt   DateTime @default(now())
 
@@ -4581,4 +4642,158 @@ model WorkSimulationOpen {
 
   @@id([simulationId, candidateId])
   @@index([candidateId])
+}
+
+/// Who runs a live session.
+enum LiveHost {
+  COLLEGE
+  COMPANY
+  UNIVERSITY
+}
+
+/// A live talk, workshop or Q&A on the video server, run by a college's placement
+/// cell (for its students), a company, or the university (for all its students).
+model LiveSession {
+  id             String    @id @default(cuid())
+  hostKind       LiveHost
+  /// The university the session belongs to: set for UNIVERSITY and COLLEGE.
+  tenantId       String?
+  collegeId      String?
+  companyId      String?
+  createdById    String
+  title          String    @db.VarChar(160)
+  about          String    @db.Text
+  /// Who is speaking, in the host's words.
+  speaker        String?   @db.VarChar(160)
+  startsAt       DateTime
+  durationMin    Int
+  /// At most this many seats; null for no limit.
+  seats          Int?
+  /// A company session open only to students who applied to it.
+  onlyApplicants Boolean   @default(false)
+  /// A meeting link to use instead, if the video fails.
+  link           String?   @db.VarChar(500)
+  cancelledAt    DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  taken  LiveSessionSeat[]
+  visits CallVisit[]
+
+  @@index([startsAt])
+  @@index([collegeId])
+  @@index([companyId])
+  @@index([tenantId])
+}
+
+/// A student's seat in a live session.
+model LiveSessionSeat {
+  id          String   @id @default(cuid())
+  sessionId   String
+  candidateId String
+  createdAt   DateTime @default(now())
+
+  session   LiveSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  candidate Candidate   @relation(fields: [candidateId], references: [id], onDelete: Cascade)
+
+  @@unique([sessionId, candidateId])
+  @@index([candidateId])
+}
+
+/// An email the university or the platform team sent to a list of people it
+/// chose by filters. Kept as the record of what went out, to how many, and by
+/// whom - the addresses themselves are not stored again here.
+model MailCampaign {
+  id         String    @id @default(cuid())
+  /// The university that sent it; null for the platform team.
+  tenantId   String?
+  sentById   String?
+  subject    String    @db.VarChar(200)
+  body       String    @db.Text
+  /// The filters that chose the people, as the screen sent them.
+  audience   Json
+  recipients Int
+  sent       Int       @default(0)
+  failed     Int       @default(0)
+  /// SENDING while it goes out, then DONE.
+  status     String    @default("SENDING") @db.VarChar(16)
+  /// The first reason a message did not go, if any did not.
+  lastError  String?   @db.Text
+  createdAt  DateTime  @default(now())
+  finishedAt DateTime?
+
+  @@index([tenantId, createdAt])
+}
+
+/// The Apli.ai helpdesk: anyone signed in asks for help - a sign-in
+/// problem, something broken, how to do a thing - and the platform team
+/// answers. Not a grievance: nobody is being complained about, and it goes
+/// to the Apli.ai team, not the college or the university.
+model SupportTicket {
+  id          String               @id @default(cuid())
+  /// HD-<number>, for talking about it.
+  number      Int                  @unique @default(autoincrement())
+  raisedById  String
+  /// Where the person was, at the time: for the desk's context.
+  tenantId    String?
+  roleAtRaise String               @db.VarChar(20)
+  category    SupportCategory
+  priority    SupportPriority      @default(NORMAL)
+  subject     String               @db.VarChar(160)
+  /// The page they were on, if they came from one.
+  page        String?              @db.VarChar(300)
+  status      SupportTicketStatus  @default(OPEN)
+  takenById   String?
+  /// Response targets, fixed when it is raised.
+  respondBy   DateTime
+  resolveBy   DateTime
+  firstResponseAt DateTime?
+  resolvedAt  DateTime?
+  createdAt   DateTime             @default(now())
+  updatedAt   DateTime             @updatedAt
+
+  raisedBy User             @relation("TicketRaiser", fields: [raisedById], references: [id], onDelete: Cascade)
+  takenBy  User?            @relation("TicketTaker", fields: [takenById], references: [id], onDelete: SetNull)
+  messages SupportMessage[]
+
+  @@index([status, respondBy])
+  @@index([raisedById, createdAt])
+  @@index([createdAt])
+}
+
+model SupportMessage {
+  id        String   @id @default(cuid())
+  ticketId  String
+  authorId  String?
+  /// From the helpdesk rather than the person who asked.
+  fromDesk  Boolean  @default(false)
+  body      String   @db.Text
+  createdAt DateTime @default(now())
+
+  ticket SupportTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  author User?         @relation(fields: [authorId], references: [id], onDelete: SetNull)
+
+  @@index([ticketId, createdAt])
+}
+
+enum SupportCategory {
+  SIGN_IN
+  ACCOUNT
+  NOT_WORKING
+  HOW_TO
+  DATA
+  OTHER
+}
+
+enum SupportPriority {
+  NORMAL
+  URGENT
+}
+
+/// OPEN: waiting on the desk. WAITING: the desk replied and waits on the
+/// person. RESOLVED: done - a reply from the person opens it again.
+enum SupportTicketStatus {
+  OPEN
+  WAITING
+  RESOLVED
 }

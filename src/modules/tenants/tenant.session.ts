@@ -5,6 +5,7 @@ import { prisma } from '../../lib/prisma.js';
 import { forbidden } from '../../lib/errors.js';
 import { scopeOf, toPublicUser, type PublicUser } from '../auth/auth.service.js';
 import { CORE_KEYS, OPEN_STUDENT_MODULES } from './catalogue.js';
+import { actingGrant } from '../roles/can.js';
 
 type ScopedUser = Parameters<typeof scopeOf>[0];
 
@@ -132,9 +133,23 @@ export async function describeSession(req: Request, user: ScopedUser): Promise<S
       ? isUniversityUnit((await prisma.candidate.findUnique({ where: { userId: user.id }, select: { college: { select: UNIT_SELECT } } }))?.college)
       : undefined;
 
+  // A university admin inside one of its own departments sees the placement cell, with that role.
+  const acting = req.session.actingUnit;
+  const actingRole = acting ? await actingGrant(acting.roleKey) : null;
+  const actingView = acting
+    ? {
+        role: 'CAMPUS' as const,
+        collegeId: acting.collegeId,
+        permissions: actingRole?.permissions ?? [],
+        roleName: actingRole?.roleName ?? null,
+        actingUnit: { collegeId: acting.collegeId, name: acting.name, access: acting.roleKey === 'campus.officer' ? ('full' as const) : ('read' as const) },
+      }
+    : {};
+
   return {
     user: {
       ...base,
+      ...actingView,
       ...(inUniversityUnit !== undefined ? { inUniversityUnit } : {}),
       tenantId: tenant?.id,
       isPlatform: req.session.isPlatform === true,

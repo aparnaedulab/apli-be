@@ -137,6 +137,7 @@ export function present(i: Viewed) {
     mentorLinkIssued: Boolean(i.mentorTokenHash),
     certificateUrl: i.certificateUrl,
     abcSubmittedAt: i.abcSubmittedAt,
+    letter: i.letterCode && i.letterIssuedAt ? { code: i.letterCode, issuedAt: i.letterIssuedAt } : null,
     hasEnded: i.endDate.getTime() < now,
     logs: i.logs.map((l) => ({
       id: l.id,

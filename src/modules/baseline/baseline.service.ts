@@ -378,9 +378,16 @@ export async function librariesOf(candidateId: string): Promise<{ tenantId: stri
   return tenantId ? [{ tenantId: null }, { tenantId }] : [{ tenantId: null }];
 }
 
-/** The mocks a student may see: the platform's, and their own institution's. */
+/** The mocks a student may see: the platform's, their institution's, and their own college's. */
 async function visibleTo(candidateId: string): Promise<Prisma.BaselineTestWhereInput> {
-  return { kind: 'MOCK', OR: await librariesOf(candidateId) };
+  const [tenantId, me] = await Promise.all([
+    studentTenantId(candidateId),
+    prisma.candidate.findUnique({ where: { id: candidateId }, select: { collegeId: true } }),
+  ]);
+  const or: Prisma.BaselineTestWhereInput[] = [{ tenantId: null }];
+  if (tenantId) or.push({ tenantId, collegeId: null });
+  if (me?.collegeId) or.push({ collegeId: me.collegeId });
+  return { kind: 'MOCK', OR: or };
 }
 
 /**
@@ -419,6 +426,7 @@ export async function listMocks(candidateId: string) {
       sections: sectionCounts(t.questions),
       forYou: t.stream === GENERAL || mine.includes(t.stream),
       fromInstitution: t.tenantId !== null,
+      fromCollege: t.collegeId !== null,
       mine: mySummary(t.attempts),
       scheduled: scheduleOf(scheduled.get(t.id), t.attempts),
     })),
@@ -467,6 +475,7 @@ export async function mockDetail(candidateId: string, id: string) {
     questionCount: test.questions.length,
     sections: sectionCounts(test.questions),
     fromInstitution: test.tenantId !== null,
+    fromCollege: test.collegeId !== null,
     mine: mySummary(attempts),
     scheduled: scheduleOf((await schedulesForCandidate(candidateId)).get(test.id), attempts),
     attempts: attempts
@@ -534,8 +543,13 @@ export async function mockAttempt(candidateId: string, id: string, number: numbe
 export interface Author {
   userId: string;
   tenantId: string | null;
+  /** A college's own library, inside its institution. */
+  collegeId?: string | null;
   canPublish: boolean;
 }
+
+/** Exactly one library: the platform's, an institution's, or a college's. */
+const libraryOf = (who: Author) => ({ tenantId: who.tenantId, collegeId: who.collegeId ?? null });
 
 const details = {
   title: z.string().trim().min(3).max(120),
@@ -627,7 +641,7 @@ export async function streamOptions() {
 }
 
 export async function requireTest(who: Author, id: string) {
-  const test = await prisma.baselineTest.findFirst({ where: { id, tenantId: who.tenantId } });
+  const test = await prisma.baselineTest.findFirst({ where: { id, ...libraryOf(who) } });
   if (!test) throw notFound('No such test.');
   return test;
 }
@@ -675,7 +689,7 @@ async function countsFor(testId: string) {
 
 export async function listTests(who: Author, kind?: BaselineKind) {
   const tests = await prisma.baselineTest.findMany({
-    where: { tenantId: who.tenantId, ...(kind ? { kind } : {}) },
+    where: { ...libraryOf(who), ...(kind ? { kind } : {}) },
     orderBy: [{ kind: 'asc' }, { isActive: 'desc' }, { updatedAt: 'desc' }],
     include: { _count: { select: { questions: true } }, createdBy: { select: { fullName: true } } },
   });
@@ -701,7 +715,7 @@ export async function listTests(who: Author, kind?: BaselineKind) {
 
 export async function testDetail(who: Author, id: string) {
   const test = await prisma.baselineTest.findFirst({
-    where: { id, tenantId: who.tenantId },
+    where: { id, ...libraryOf(who) },
     include: { questions: { orderBy: orderQuestions }, createdBy: { select: { fullName: true } } },
   });
   if (!test) throw notFound('No such test.');
@@ -771,12 +785,13 @@ export async function testDetail(who: Author, id: string) {
 export async function createTest(who: Author, data: z.infer<typeof createSchema>) {
   // The starting test is everybody's first impression of the platform: the
   // platform's to set, by somebody who can publish.
-  if (data.kind === 'STARTING' && (who.tenantId !== null || !who.canPublish)) {
+  if (data.kind === 'STARTING' && (who.tenantId !== null || who.collegeId || !who.canPublish)) {
     throw forbidden('Only the platform team can make a starting test. Make a mock test instead.');
   }
   const test = await prisma.baselineTest.create({
     data: {
       tenantId: who.tenantId,
+      collegeId: who.collegeId ?? null,
       createdById: who.userId,
       kind: data.kind,
       title: data.title,

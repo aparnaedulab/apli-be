@@ -86,6 +86,14 @@ async function loadGrant(req: Request): Promise<Grant | null> {
     return null;
   }
 
+  // A university admin inside one of its own departments holds a college role
+  // there (modules/campus/actingUnit.ts), not their admin role.
+  const acting = req.session.actingUnit;
+  if (acting) {
+    req.grant = await actingGrant(acting.roleKey);
+    return req.grant;
+  }
+
   const select = { role: { select: { id: true, name: true, permissions: true, isActive: true } } };
 
   const [campus, company, admin] = await Promise.all([
@@ -109,6 +117,16 @@ async function loadGrant(req: Request): Promise<Grant | null> {
 
   req.grant = { roleId: role.id, roleName: role.name, permissions: readPermissions(role) };
   return req.grant;
+}
+
+/** The college role held while acting for a university department. */
+export async function actingGrant(roleKey: string): Promise<Grant | null> {
+  const role = await prisma.platformRole.findUnique({
+    where: { key: roleKey },
+    select: { id: true, name: true, permissions: true, isActive: true },
+  });
+  if (!role || !role.isActive) return null;
+  return { roleId: role.id, roleName: role.name, permissions: readPermissions(role) };
 }
 
 export async function permissionsFor(req: Request): Promise<Permission[]> {

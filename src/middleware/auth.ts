@@ -29,6 +29,8 @@ declare module 'express-session' {
 const PUBLIC_ROUTES: ReadonlyArray<RegExp> = [
   /^\/health$/,
   /^\/auth\/login$/,
+  /^\/auth\/login\/code$/, // the code step: the session holds who passed the password
+  /^\/auth\/login\/code$/, // the code step: the session holds who passed the password
   /^\/auth\/logout$/, // idempotent, and must work even with a dead session
   /^\/auth\/invite\/[^/]+$/, // preview an invitation before accepting it
   /^\/auth\/invite\/[^/]+\/accept$/,
@@ -39,7 +41,9 @@ const PUBLIC_ROUTES: ReadonlyArray<RegExp> = [
   /^\/files\/[^/]+$/, // institution logos and favicons, shown on the sign-in page
   /^\/internships\/review\/[^/]+$/, // a mentor's evaluation link - the token is the credential
   /^\/proof\/certificates\/[^/]+$/, // anyone may check a simulation certificate is real
+  /^\/proof\/certificates\/[^/]+\/qr\.svg$/, // and print its check code
   /^\/public\/tenants\/[^/]+$/, // an institution's branded sign-in page and Contact us
+  /^\/public\/college-portals\/[^/]+$/, // a college's branded sign-in page
 
   // A student registering themselves, where their institution allows it.
   // The college code is what identifies the institution - both of these
@@ -61,7 +65,7 @@ const PUBLIC_ROUTES: ReadonlyArray<RegExp> = [
 
 ];
 
-function isPublic(path: string): boolean {
+export function isPublic(path: string): boolean {
   return PUBLIC_ROUTES.some((pattern) => pattern.test(path));
 }
 
@@ -86,7 +90,9 @@ export function requireAuth(req: Request, _res: Response, next: NextFunction): v
  *   router.use(requireRole('CAMPUS'));
  */
 export function requireRole(...allowed: Role[]) {
-  return function roleGuard(req: Request, _res: Response, next: NextFunction): void {
+  // Stamped, like can(): the API reference reads which roles a route is for.
+  return Object.assign(roleGuard, { roles: allowed });
+  function roleGuard(req: Request, _res: Response, next: NextFunction): void {
     const role = req.session?.role;
     if (!role) {
       next(unauthorized());
@@ -97,7 +103,7 @@ export function requireRole(...allowed: Role[]) {
       return;
     }
     next();
-  };
+  }
 }
 
 /**

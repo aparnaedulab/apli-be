@@ -1,3 +1,5 @@
+import { qrSvg } from '../../lib/qr.js';
+import { checkLetter, checkLink } from '../internships/letter.js';
 import { Router } from 'express';
 import { EnrolmentStatus, SimulationStatus } from '@prisma/client';
 import { z } from 'zod';
@@ -55,9 +57,26 @@ proofRouter.get(
   '/certificates/:code',
   asyncHandler(async (req, res) => {
     // Earlier certificates, and those from the rebuilt student app's work simulations.
-    const cert = (await checkCertificate(req.params.code ?? '')) ?? (await checkWorkCertificate(req.params.code ?? ''));
+    const cert = await anyCertificate(req.params.code ?? '');
     if (!cert) throw notFound('This is not a valid certificate.');
     res.json({ certificate: cert });
+  }),
+);
+
+/** Earlier certificates, the rebuilt student app's, and internship completion letters. */
+async function anyCertificate(code: string) {
+  return (await checkCertificate(code)) ?? (await checkWorkCertificate(code)) ?? (await checkLetter(code));
+}
+
+/** GET /api/proof/certificates/:code/qr.svg - a QR code for a real certificate's check page, for printing on it. */
+proofRouter.get(
+  '/certificates/:code/qr.svg',
+  asyncHandler(async (req, res) => {
+    const cert = await anyCertificate(req.params.code ?? '');
+    if (!cert) throw notFound('This is not a valid certificate.');
+    res.setHeader('Content-Type', 'image/svg+xml');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.send(qrSvg(checkLink(cert.code)));
   }),
 );
 

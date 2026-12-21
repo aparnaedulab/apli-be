@@ -535,10 +535,13 @@ export async function saveReview(candidateId: string, slug: string, input: { sta
   const comment = input.comment?.trim() || null;
   // Words are the only thing the home page could show, so no words, no yes.
   const onHomePage = Boolean(input.onHomePage && comment);
+  const before = await prisma.workSimulationReview.findUnique({ where: { runId: run.id }, select: { comment: true, stars: true, homeStatus: true } });
+  // New words, or new stars, are checked again before the home page shows them.
+  const recheck = !before || before.comment !== comment || before.stars !== input.stars;
   await prisma.workSimulationReview.upsert({
     where: { runId: run.id },
     create: { runId: run.id, stars: input.stars, comment, onHomePage },
-    update: { stars: input.stars, comment, onHomePage },
+    update: { stars: input.stars, comment, onHomePage, ...(recheck ? { homeStatus: 'PENDING', homeDecidedAt: null, homeDecidedBy: null } : {}) },
   });
   return simulationDetail(candidateId, slug);
 }

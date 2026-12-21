@@ -190,6 +190,21 @@ const schema = z.object({
   UPLOAD_DIR: z.string().trim().min(1).default('uploads'),
 
   /**
+   * Optional. Where deploy/backup.sh writes the nightly backups; the server
+   * only reads its latest.json, to warn when the last backup is old or failed.
+   * Unset, the backup check reads as not set up.
+   */
+  BACKUP_DIR: optional(z.string().trim().min(1)),
+  /** A backup older than this many hours is reported as late. */
+  BACKUP_MAX_AGE_HOURS: z.coerce.number().positive().default(26),
+  /**
+   * Optional. A chat webhook (Slack, Teams or Google Chat incoming webhook)
+   * that system alerts are posted to as well as the platform team's bell.
+   * Alerts are never emailed.
+   */
+  ALERT_WEBHOOK_URL: optional(z.string().trim().url()),
+
+  /**
    * Optional. With a key, mock-interview answers also get AI feedback from
    * Claude; without one the built-in feedback is used, and nothing else about
    * the portal changes.

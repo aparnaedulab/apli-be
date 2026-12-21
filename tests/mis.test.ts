@@ -177,3 +177,110 @@ describe('students ready for a drive', () => {
     expect((await other.admin('GET', `/mis/drives/${drive.id}`)).status).toBe(404);
   });
 });
+
+describe('colleges side by side', () => {
+  it('compares picked colleges against the university, counts interviews, and keeps to its own colleges', async () => {
+    const { admin, tenant, college, batch, a } = await world();
+    const sister = await makeCollege('Demo Arts College', tenant.id);
+    const sisterBatch = await makeBatch(sister.id);
+    await makeStudent(sisterBatch.id, { collegeId: sister.id });
+
+    // One interview round decided for a student of the first college.
+    const company = await makeCompany();
+    const recruiter = await makeRecruiter(company.id);
+    const job = await makeJob(company.id, recruiter.id, { rounds: 1 });
+    await db.round.updateMany({ where: { jobId: job.id }, data: { type: 'LIVE_INTERVIEW' } });
+    const round = await db.round.findFirstOrThrow({ where: { jobId: job.id } });
+    const season = await makeDrive(college.id, batch.id);
+    const app = await db.application.create({ data: { candidateId: a.candidate.id, jobId: job.id, placementId: season.id } });
+    await db.roundResult.create({ data: { applicationId: app.id, roundId: round.id, outcome: 'PASSED' } });
+
+    const r = await admin('GET', `/mis/compare?colleges=${sister.id},${college.id}`);
+    expect(r.status).toBe(200);
+    // In the order picked.
+    expect(r.body.colleges.map((c: { name: string }) => c.name)).toEqual(['Demo Arts College', 'Demo Engineering College']);
+    expect(r.body.colleges[1].readiness.students).toBe(2);
+    expect(r.body.colleges[1].interviews).toMatchObject({ sat: 1, cleared: 1, clearedPct: 100 });
+    expect(r.body.colleges[0].interviews.sat).toBe(0);
+    expect(r.body.university.readiness.students).toBe(3);
+    expect(r.body.university.interviews.sat).toBe(1);
+
+    const many = [];
+    for (const i of [1, 2, 3]) many.push(await makeCollege(`Demo College ${i}`, tenant.id));
+    expect((await admin('GET', `/mis/compare?colleges=${[college.id, sister.id, ...many.map((c) => c.id)].join(',')}`)).status).toBe(400);
+
+    const other = await world();
+    expect((await admin('GET', `/mis/compare?colleges=${college.id},${other.college.id}`)).status).toBe(400);
+  });
+});
+
+describe('readiness by department, with the university’s own departments apart', () => {
+  it('groups students by course and branch, and marks university departments first', async () => {
+    const { admin, tenant, a, b } = await world();
+    await db.candidate.update({ where: { id: a.candidate.id }, data: { course: 'B.E.', specialisation: 'Mechanical' } });
+    await db.candidate.update({ where: { id: b.candidate.id }, data: { course: 'B.E.', specialisation: 'Civil' } });
+    const type = await db.collegeType.upsert({ where: { name: 'University department' }, update: {}, create: { name: 'University department' } });
+    const unit = await makeCollege('Demo University Departments', tenant.id);
+    await db.college.update({ where: { id: unit.id }, data: { collegeTypeId: type.id } });
+    const unitBatch = await makeBatch(unit.id);
+    const c = await makeStudent(unitBatch.id, { collegeId: unit.id });
+    await db.candidate.update({ where: { id: c.candidate.id }, data: { course: 'M.Sc.', specialisation: 'Physics' } });
+
+    const r = await admin('GET', '/mis/readiness');
+    expect(r.body.departments.map((d: { course: string; branch: string; students: number }) => [d.course, d.branch, d.students])).toEqual([
+      ['B.E.', 'Civil', 1],
+      ['B.E.', 'Mechanical', 1],
+      ['M.Sc.', 'Physics', 1],
+    ]);
+    expect(r.body.colleges[0]).toMatchObject({ name: 'Demo University Departments', unit: true });
+    expect(r.body.colleges[1]).toMatchObject({ unit: false });
+    const options = await admin('GET', '/mis/options');
+    expect(options.body.colleges[0]).toMatchObject({ id: unit.id, unit: true });
+  });
+});
+
+describe('outcome targets', () => {
+  it('counts from the records against the RFP numbers, lets the university set its own with dates, and shows pace', async () => {
+    const { admin, tenant, college, batch, a, b } = await world();
+    // One course of two lessons: a finishes it, b does one lesson.
+    const course = await db.learnCourse.create({ data: { title: 'Demo percentages', isActive: true, tenantId: tenant.id } });
+    const [l1, l2] = [
+      await db.learnLesson.create({ data: { courseId: course.id, title: 'One', position: 1 } }),
+      await db.learnLesson.create({ data: { courseId: course.id, title: 'Two', position: 2 } }),
+    ];
+    await db.learnProgress.createMany({
+      data: [
+        { lessonId: l1.id, candidateId: a.candidate.id, completedAt: new Date() },
+        { lessonId: l2.id, candidateId: a.candidate.id, completedAt: new Date() },
+        { lessonId: l1.id, candidateId: b.candidate.id, completedAt: new Date() },
+      ],
+    });
+    // a is placed.
+    const company = await makeCompany();
+    const recruiter = await makeRecruiter(company.id);
+    const job = await makeJob(company.id, recruiter.id, { rounds: 1 });
+    const season = await makeDrive(college.id, batch.id);
+    await db.application.create({ data: { candidateId: a.candidate.id, jobId: job.id, placementId: season.id, status: 'ACCEPTED' } });
+
+    let r = await admin('GET', '/mis/targets');
+    expect(r.status).toBe(200);
+    const row = (k: string) => r.body.rows.find((x: { key: string }) => x.key === k);
+    expect(r.body.targets).toMatchObject({ modules: 500, completions: 2000, placed: 200, isDefault: true });
+    expect(row('completions')).toMatchObject({ value: 1, target: 2000 });
+    expect(row('placed')).toMatchObject({ value: 1, pace: null });
+    expect(row('modules').value).toBeGreaterThanOrEqual(1);
+
+    // Its own targets, with dates: halfway through, 1 of 2 placed is on pace.
+    const startsOn = new Date(Date.now() - 365 * 86_400_000).toISOString();
+    const dueBy = new Date(Date.now() + 365 * 86_400_000).toISOString();
+    r = await admin('PUT', '/mis/targets', { modules: 10, completions: 4, placed: 2, companies: 5, simulations: 3, startsOn, dueBy });
+    expect(r.status).toBe(200);
+    expect(r.body.elapsedPct).toBe(50);
+    expect(row('placed')).toMatchObject({ target: 2, expected: 1, pace: 'ON_PACE' });
+    expect(row('completions')).toMatchObject({ target: 4, expected: 2, pace: 'BEHIND' });
+    expect((await admin('PUT', '/mis/targets', { modules: 10, completions: 4, placed: 2, companies: 5, simulations: 3, startsOn: dueBy, dueBy: startsOn })).status).toBe(400);
+
+    r = await admin('DELETE', '/mis/targets');
+    expect(r.body.targets.isDefault).toBe(true);
+  });
+});

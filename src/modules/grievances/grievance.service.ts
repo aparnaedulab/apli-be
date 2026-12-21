@@ -7,6 +7,7 @@ import {
   type Prisma,
 } from '@prisma/client';
 import { prisma } from '../../lib/prisma.js';
+import { readPermissions } from '../roles/can.js';
 import { badRequest, conflict, forbidden, notFound } from '../../lib/errors.js';
 import { tenantHasModule } from '../tenants/tenant.context.js';
 import { isUniversityUnit, UNIT_SELECT } from '../../lib/universityUnit.js';
@@ -110,7 +111,7 @@ export function deadlines(level: GrievanceLevel, rules: GrievanceRules, from = n
 export async function sweep(where: Prisma.GrievanceWhereInput = {}, now = new Date()) {
   const late = await prisma.grievance.findMany({
     where: { ...where, level: GrievanceLevel.COLLEGE, status: { in: OPEN_STATES }, resolveBy: { lt: now } },
-    select: { id: true, raisedById: true, number: true, tenantId: true },
+    select: { id: true, raisedById: true, number: true, tenantId: true, collegeId: true },
   });
   const rulesOf = new Map<string, GrievanceRules>();
   const rules = async (tenantId: string) => {
@@ -140,6 +141,7 @@ export async function sweep(where: Prisma.GrievanceWhereInput = {}, now = new Da
       }),
     ]);
     await tell(g.raisedById, g.number, 'escalated to the university', 'The college did not resolve it in time.');
+    await alertDesk({ ...g, level: GrievanceLevel.UNIVERSITY }, 'came up from a college', 'The college did not resolve it by its deadline. Turnaround times now run at the university.');
   }
 
   // Resolved and left at least a day: each closes on its own institution's clock.
@@ -172,6 +174,49 @@ async function tell(userId: string, number: number, what: string, body: string) 
 }
 
 export const ref = (n: number) => `G-${String(n).padStart(6, '0')}`;
+
+/** Where each desk reads its grievances. */
+const DESK_LINK: Record<GrievanceLevel, string> = {
+  COLLEGE: '/campus/grievances',
+  UNIVERSITY: '/admin/grievances',
+  PLATFORM: '/platform/grievances',
+};
+
+/**
+ * The people who answer grievances at a level: the college's staff who may
+ * handle them, the university's, or the platform team.
+ */
+async function deskOf(level: GrievanceLevel, collegeId: string | null, tenantId: string): Promise<string[]> {
+  const role = { select: { permissions: true, isActive: true } };
+  const user = { select: { isActive: true } };
+  const members =
+    level === GrievanceLevel.COLLEGE
+      ? collegeId
+        ? await prisma.campusMember.findMany({ where: { collegeId }, select: { userId: true, role, user } })
+        : []
+      : await prisma.adminMember.findMany({ where: { tenantId: level === GrievanceLevel.PLATFORM ? null : tenantId }, select: { userId: true, role, user } });
+  return members
+    .filter((m) => m.user.isActive && (level === GrievanceLevel.PLATFORM || readPermissions(m.role).includes('grievance:handle')))
+    .map((m) => m.userId);
+}
+
+/**
+ * Rings the bell at the desk a grievance is with. Never for the person who
+ * raised it or the one acting - and never with what it says: the subject is
+ * for the desk's own page, where who may read it is checked.
+ */
+async function alertDesk(
+  g: { level: GrievanceLevel; collegeId: string | null; tenantId: string; number: number; raisedById: string },
+  title: string,
+  body: string,
+  except: string | null = null,
+) {
+  const ids = (await deskOf(g.level, g.collegeId, g.tenantId)).filter((id) => id !== g.raisedById && id !== except);
+  if (ids.length === 0) return;
+  await prisma.notification.createMany({
+    data: ids.map((userId) => ({ userId, type: 'grievance.desk', title: `${ref(g.number)}: ${title}`, body, link: DESK_LINK[g.level] })),
+  });
+}
 
 /* -------------------------------------------------------------------------- */
 /* Shapes                                                                      */
@@ -357,6 +402,7 @@ export async function raise(raiser: Raiser, input: RaiseInput) {
       messages: { create: { authorId: raiser.userId, by: 'RAISER', kind: 'RAISED', body: null } },
     },
   });
+  await alertDesk(g, 'a new grievance', `${up ? why : 'Raised with your college.'} A first reply is due within the turnaround time.`);
   return g.id;
 }
 
@@ -531,6 +577,10 @@ export async function act(
     prisma.grievanceMessage.create({ data: msg(kind) }),
   ]);
   if (told) await tell(g.raisedById, g.number, told[0], told[1]);
+  if (action === 'escalate') {
+    await alertDesk({ ...g, level: GrievanceLevel.UNIVERSITY }, 'came up from a college', viewer === 'raiser' ? 'The person who raised it asked for the university to decide.' : 'The college sent it up.', userId);
+  }
+  if (action === 'reply' && viewer === 'raiser') await alertDesk(g, 'a new message from the person who raised it', 'Read and answer it on your grievance desk.', userId);
   return getOne(scope, viewer, id);
 }
 

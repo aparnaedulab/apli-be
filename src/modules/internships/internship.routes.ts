@@ -1,4 +1,5 @@
-import { Router, type Request } from 'express';
+import { Router, type Request, type Response } from 'express';
+import { issueLetter, letterPdf } from './letter.js';
 import rateLimit from 'express-rate-limit';
 import { z } from 'zod';
 import { asyncHandler } from '../../middleware/errorHandler.js';
@@ -138,6 +139,21 @@ mine.get(
     res.json({ internships, importable: offers });
   }),
 );
+
+/** GET /api/internships/mine/:id/letter.pdf - my completion letter, once the college has issued it. */
+mine.get(
+  '/:id/letter.pdf',
+  asyncHandler(async (req, res) => {
+    sendPdf(res, await letterPdf(req.params.id!, { candidateId: requireCandidateId(req) }));
+  }),
+);
+
+function sendPdf(res: Response, pdf: { file: Buffer; name: string }) {
+  res.setHeader('Content-Type', 'application/pdf');
+  res.setHeader('Content-Disposition', `attachment; filename="${pdf.name}"`);
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.send(pdf.file);
+}
 
 /** POST /api/internships/mine - propose one. */
 mine.post(
@@ -303,6 +319,25 @@ college.post(
       })
       .parse(req.body);
     res.json({ internship: await complete(requireCollegeId(req), req.params.id!, input) });
+  }),
+);
+
+/** POST /api/internships/college/:id/letter - issue the completion letter (once; again returns the same). */
+college.post(
+  '/:id/letter',
+  can('student:verify'),
+  asyncHandler(async (req, res) => {
+    const letter = await issueLetter(requireCollegeId(req), req.params.id!, req.session.userId!);
+    res.json({ letter, internship: await getForCollege(requireCollegeId(req), req.params.id!) });
+  }),
+);
+
+/** GET /api/internships/college/:id/letter.pdf */
+college.get(
+  '/:id/letter.pdf',
+  can('student:read'),
+  asyncHandler(async (req, res) => {
+    sendPdf(res, await letterPdf(req.params.id!, { collegeId: requireCollegeId(req) }));
   }),
 );
 

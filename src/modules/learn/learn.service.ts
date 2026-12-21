@@ -345,7 +345,7 @@ async function requireLesson(who: Author, courseId: string, lessonId: string) {
 async function checkPracticeTest(who: Author, id: string | null | undefined) {
   if (!id) return null;
   const test = await prisma.baselineTest.findFirst({
-    where: { id, kind: 'MOCK', OR: who.tenantId ? [{ tenantId: null }, { tenantId: who.tenantId }] : [{ tenantId: null }] },
+    where: { id, kind: 'MOCK', OR: who.tenantId ? [{ tenantId: null }, { tenantId: who.tenantId, collegeId: null }] : [{ tenantId: null }] },
   });
   if (!test) throw badRequest('Choose one of the mock tests in your library.');
   return test.id;
@@ -354,7 +354,7 @@ async function checkPracticeTest(who: Author, id: string | null | undefined) {
 /** The mock tests a course can point at, for the picker. */
 export async function practiceOptions(who: Author) {
   const tests = await prisma.baselineTest.findMany({
-    where: { kind: 'MOCK', OR: who.tenantId ? [{ tenantId: null }, { tenantId: who.tenantId }] : [{ tenantId: null }] },
+    where: { kind: 'MOCK', OR: who.tenantId ? [{ tenantId: null }, { tenantId: who.tenantId, collegeId: null }] : [{ tenantId: null }] },
     orderBy: { title: 'asc' },
     select: { id: true, title: true, stream: true, isActive: true },
   });

@@ -79,6 +79,11 @@ export interface PublicUser {
   permissions: Permission[];
   /** The role's own name, so a refusal can say which role lacked the power. */
   roleName: string | null;
+  /**
+   * Set while a university admin is inside one of its own departments'
+   * placement cells (modules/campus/actingUnit.ts). `role` then reads CAMPUS.
+   */
+  actingUnit?: { collegeId: string; name: string; access: 'full' | 'read' };
 }
 
 /** What a session payload needs: the scope relations and the role on each. */

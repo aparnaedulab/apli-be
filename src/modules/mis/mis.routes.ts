@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { asyncHandler } from '../../middleware/errorHandler.js';
 import { requireRole } from '../../middleware/auth.js';
 import { prisma } from '../../lib/prisma.js';
+import { isUniversityUnit, UNIT_SELECT } from '../../lib/universityUnit.js';
 import { can } from '../roles/can.js';
 import { requireTenantId } from '../tenants/tenant.context.js';
 import {
@@ -13,9 +14,12 @@ import {
   readinessFilter,
   readinessReport,
   removeSchedule,
+  scheduleDetail,
   scheduleSchema,
   schedulableTests,
 } from './mis.service.js';
+import { compareColleges, compareQuery } from './compare.service.js';
+import { resetTargets, saveTargets, targetReport, targetsSchema } from './targets.service.js';
 import { driveWorkbook, readinessWorkbook, schedulesWorkbook } from './mis.workbook.js';
 
 /**
@@ -43,7 +47,7 @@ misRouter.get(
   asyncHandler(async (req, res) => {
     const tenantId = requireTenantId(req);
     const [colleges, batches, tests, drives] = await Promise.all([
-      prisma.college.findMany({ where: { tenantId }, select: { id: true, name: true }, orderBy: { name: 'asc' } }),
+      prisma.college.findMany({ where: { tenantId }, select: { id: true, name: true, ...UNIT_SELECT }, orderBy: { name: 'asc' } }),
       prisma.batch.findMany({
         where: { tenantId },
         select: { id: true, name: true, collegeId: true, graduationYear: true, _count: { select: { memberships: true } } },
@@ -53,7 +57,8 @@ misRouter.get(
       drivesFor(tenantId),
     ]);
     res.json({
-      colleges,
+      // The university's own departments marked, so screens can list them apart.
+      colleges: colleges.map((c) => ({ id: c.id, name: c.name, unit: isUniversityUnit(c) })).sort((a, b) => Number(b.unit) - Number(a.unit)),
       batches: batches.map((b) => ({ id: b.id, name: b.name, collegeId: b.collegeId, graduationYear: b.graduationYear, students: b._count.memberships })),
       tests,
       drives,
@@ -67,6 +72,45 @@ misRouter.get(
   can('report:read'),
   asyncHandler(async (req, res) => {
     res.json(await readinessReport(requireTenantId(req), readinessFilter.parse(req.query)));
+  }),
+);
+
+/** Outcome targets and where the university stands against them. */
+misRouter.get(
+  '/targets',
+  can('report:read'),
+  asyncHandler(async (req, res) => {
+    res.json(await targetReport(requireTenantId(req)));
+  }),
+);
+
+/** The university sets its own targets; the RFP's numbers until it does. */
+misRouter.put(
+  '/targets',
+  can('college:write'),
+  asyncHandler(async (req, res) => {
+    const tenantId = requireTenantId(req);
+    await saveTargets(tenantId, targetsSchema.parse(req.body), req.session.userId!);
+    res.json(await targetReport(tenantId));
+  }),
+);
+
+misRouter.delete(
+  '/targets',
+  can('college:write'),
+  asyncHandler(async (req, res) => {
+    const tenantId = requireTenantId(req);
+    await resetTargets(tenantId);
+    res.json(await targetReport(tenantId));
+  }),
+);
+
+/** Up to four colleges side by side, against the university as a whole. */
+misRouter.get(
+  '/compare',
+  can('report:read'),
+  asyncHandler(async (req, res) => {
+    res.json(await compareColleges(requireTenantId(req), compareQuery.parse(req.query)));
   }),
 );
 
@@ -110,6 +154,16 @@ misRouter.delete(
   asyncHandler(async (req, res) => {
     await removeSchedule(requireTenantId(req), z.string().parse(req.params.id));
     res.status(204).end();
+  }),
+);
+
+/** GET /api/mis/schedules/:id - one batch's results: students, sections, hardest questions. */
+misRouter.get(
+  '/schedules/:id',
+  can('report:read'),
+  can('student:read'),
+  asyncHandler(async (req, res) => {
+    res.json(await scheduleDetail({ tenantId: requireTenantId(req) }, z.string().parse(req.params.id)));
   }),
 );
 

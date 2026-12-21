@@ -43,7 +43,7 @@ export const slugSchema = z
   .refine((s) => !RESERVED_SLUGS.has(s), 'That address is reserved by the platform.');
 
 /** A hex colour, #rgb or #rrggbb, stored as #rrggbb. */
-const colourSchema = z
+export const colourSchema = z
   .string()
   .trim()
   .regex(/^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/, 'Use a hex colour, for example #1d3b8b.')
@@ -66,7 +66,7 @@ const urlOrBlank = z
  * full https link to one hosted elsewhere. Nothing else - no other paths,
  * no data: URLs.
  */
-const imageRef = z
+export const imageRef = z
   .string()
   .trim()
   .max(500)

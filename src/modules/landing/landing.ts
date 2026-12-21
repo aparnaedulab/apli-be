@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { CompanyStatus, RunStatus, WorkSimulationStatus } from '@prisma/client';
 import { prisma } from '../../lib/prisma.js';
 import { asyncHandler } from '../../middleware/errorHandler.js';
+import { homeText } from './homeAdmin.js';
 
 /**
  * Everything the public home page shows about what is on Apli.ai, straight
@@ -9,7 +10,7 @@ import { asyncHandler } from '../../middleware/errorHandler.js';
  * themselves, what students said, and a few honest totals.
  *
  * Nothing here can identify a student. Reviews appear only when the student
- * ticked "show this on the home page", and are signed with a course and year,
+ * ticked "show this on the home page" and the platform team approved them, and are signed with a course and year,
  * never a name. Totals are counts across the whole platform.
  */
 
@@ -117,7 +118,7 @@ export async function landing() {
   const liveIds = sims.map((s) => s.id);
   const [reviews, started, finished, shared, students, finishedBy, goingBy, finishedByField] = await Promise.all([
     prisma.workSimulationReview.findMany({
-      where: { onHomePage: true, stars: { gte: 4 }, comment: { not: null }, run: { simulationId: { in: liveIds } } },
+      where: { onHomePage: true, homeStatus: 'APPROVED', stars: { gte: 4 }, comment: { not: null }, run: { simulationId: { in: liveIds } } },
       orderBy: { createdAt: 'desc' },
       take: 12,
       select: {
@@ -182,6 +183,7 @@ landingRouter.get(
   '/landing',
   asyncHandler(async (_req, res) => {
     res.set('Cache-Control', 'public, max-age=120');
-    res.json(await landing());
+    const [data, text] = await Promise.all([landing(), homeText()]);
+    res.json({ ...data, text });
   }),
 );

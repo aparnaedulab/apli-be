@@ -3,7 +3,8 @@ import { testReport } from './baseline.report.js';
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import { z } from 'zod';
 import { asyncHandler } from '../../middleware/errorHandler.js';
-import { requireCandidateId, requireRole } from '../../middleware/auth.js';
+import { requireCandidateId, requireCollegeId, requireRole } from '../../middleware/auth.js';
+import { prisma } from '../../lib/prisma.js';
 import { forbidden, unauthorized } from '../../lib/errors.js';
 import { can, hasPermission } from '../roles/can.js';
 import { requirePlatform, requireTenantId } from '../tenants/tenant.context.js';
@@ -387,3 +388,19 @@ libraryRoutes(institutionMockRouter, async (req) => ({
   tenantId: requireTenantId(req),
   canPublish: await canPublish(req),
 }));
+
+/**
+ * A college's own library: /api/campus/tests/library/...
+ *
+ * For its placement cell. Seen by that college's students and nobody else's,
+ * not even the rest of its university.
+ */
+export const campusMockRouter = Router();
+
+campusMockRouter.use(requireRole('CAMPUS'));
+libraryRoutes(campusMockRouter, async (req) => {
+  const collegeId = requireCollegeId(req);
+  const college = await prisma.college.findUnique({ where: { id: collegeId }, select: { tenantId: true } });
+  if (!college) throw forbidden('This account is not linked to a college.');
+  return { userId: req.session.userId!, tenantId: college.tenantId, collegeId, canPublish: await canPublish(req) };
+});

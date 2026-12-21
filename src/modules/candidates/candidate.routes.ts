@@ -7,6 +7,7 @@ import { isAssetRef, removeAsset, saveTenantAsset } from '../tenants/assets.js';
 import { Prisma, RecordSource, ResumeSource } from '@prisma/client';
 import { asyncHandler } from '../../middleware/errorHandler.js';
 import { badgesFor } from './badges.js';
+import { setGoal, streakFor } from './streak.js';
 import { requireCandidateId, requireRole } from '../../middleware/auth.js';
 import { renderResume, resumeBuildSchema } from './resume.js';
 import { fitFor, printed } from './resumeFit.js';
@@ -251,6 +252,28 @@ candidateRouter.get(
   '/badges',
   asyncHandler(async (req, res) => {
     res.json({ badges: await badgesFor(requireCandidateId(req)) });
+  }),
+);
+
+/**
+ * GET /api/candidate/streak - the student's own practice streak and weekly goal.
+ * Private: no company, college or other student ever sees it.
+ */
+candidateRouter.get(
+  '/streak',
+  asyncHandler(async (req, res) => {
+    res.json({ streak: await streakFor(requireCandidateId(req)) });
+  }),
+);
+
+/** PUT /api/candidate/streak/goal { days: 1..7 | null } */
+candidateRouter.put(
+  '/streak/goal',
+  asyncHandler(async (req, res) => {
+    const { days } = z.object({ days: z.number().int().min(1).max(7).nullable() }).parse(req.body);
+    const candidateId = requireCandidateId(req);
+    await setGoal(candidateId, days);
+    res.json({ streak: await streakFor(candidateId) });
   }),
 );
 

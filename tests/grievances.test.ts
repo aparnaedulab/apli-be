@@ -315,3 +315,42 @@ describe('the fences', () => {
     expect((await w.student('POST', '/g/mine', grievance)).status).toBe(403);
   });
 });
+
+describe('the desks hear about it', () => {
+  it('rings the college desk for a new grievance and a reply, and the university desk when it comes up', async () => {
+    const w = await world();
+    const officer = await staff(w.college.id, w.tenant.id);
+    await universityDesk(w.tenant.id);
+    // Another college's desk hears nothing.
+    const elsewhere = await makeCollege('Demo Other College', w.tenant.id);
+    await staff(elsewhere.id, w.tenant.id);
+
+    const deskNotes = async (where: object) =>
+      db.notification.findMany({ where: { type: 'grievance.desk', user: where }, select: { title: true, body: true, link: true } });
+    const atCollege = { campusMember: { collegeId: w.college.id } };
+    const atOther = { campusMember: { collegeId: elsewhere.id } };
+    const atUniversity = { adminMember: { tenantId: w.tenant.id } };
+
+    const g = (await w.student('POST', '/g/mine', grievance)).body.grievance;
+    let notes = await deskNotes(atCollege);
+    expect(notes).toHaveLength(1);
+    expect(notes[0]).toMatchObject({ title: `${g.ref}: a new grievance`, link: '/campus/grievances' });
+    // The bell does not carry what the grievance says.
+    expect(JSON.stringify(notes)).not.toContain(grievance.subject);
+
+    await officer('POST', `/g/college/${g.id}/reply`, { text: 'We are checking with the company.' });
+    // The officer's own reply rings nobody at the college.
+    expect(await deskNotes(atCollege)).toHaveLength(1);
+    await w.student('POST', `/g/mine/${g.id}/reply`, { text: 'Thank you, the role is still listed.' });
+    expect(await deskNotes(atCollege)).toHaveLength(2);
+
+    expect(await deskNotes(atUniversity)).toHaveLength(0);
+    await officer('POST', `/g/college/${g.id}/resolve`, { text: 'The company withdrew the role for everyone, not only for you.' });
+    const up = await w.student('POST', `/g/mine/${g.id}/escalate`, { text: 'The role is still listed for others.' });
+    expect(up.body).toMatchObject({ grievance: { level: 'UNIVERSITY' } });
+    notes = await deskNotes(atUniversity);
+    expect(notes).toHaveLength(1);
+    expect(notes[0]).toMatchObject({ title: `${g.ref}: came up from a college`, link: '/admin/grievances' });
+    expect(await deskNotes(atOther)).toHaveLength(0);
+  });
+});

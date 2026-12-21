@@ -1,5 +1,8 @@
 import { join, resolve } from 'node:path';
 import { landingRouter } from './modules/landing/landing.js';
+import { mailOutRouter } from './modules/mail/campaign.js';
+import { twoFactorRouter } from './modules/auth/twoFactor.js';
+import { homeAdminRouter } from './modules/landing/homeAdmin.js';
 import express, { type Express, type Request, type Response } from 'express';
 import session from 'express-session';
 import MySQLStoreFactory from 'express-mysql-session';
@@ -14,6 +17,7 @@ import { asyncHandler, errorHandler, notFoundHandler } from './middleware/errorH
 import { prisma } from './lib/prisma.js';
 import { companyAccessGate } from './modules/company/memberAccess.js';
 import { authRouter } from './modules/auth/auth.routes.js';
+import { actingUnitAdminRouter, actingUnitLeaveRouter } from './modules/campus/actingUnit.js';
 import { collegesRouter } from './modules/admin/colleges.routes.js';
 import { adminRouter } from './modules/admin/admin.routes.js';
 import { campusRouter } from './modules/campus/campus.routes.js';
@@ -48,6 +52,8 @@ import {
 import { notificationRouter } from './modules/notifications/notification.routes.js';
 import { noticeRouter } from './modules/notices/notice.routes.js';
 import { helpRouter } from './modules/help/help.routes.js';
+import { helpAskRouter } from './modules/help/ask.js';
+import { systemRouter } from './modules/ops/system.js';
 import { interviewBankRouter } from './modules/mockInterview/admin.routes.js';
 import { mailRouter } from './modules/mail/mail.routes.js';
 import {
@@ -65,6 +71,7 @@ import { companyPageRouter } from './modules/showcase/companyPage.routes.js';
 import { companyPostsRouter } from './modules/showcase/companyPosts.routes.js';
 import { internshipRouter } from './modules/internships/internship.routes.js';
 import { grievanceRouter } from './modules/grievances/grievance.routes.js';
+import { helpdeskDeskRouter, helpdeskRouter } from './modules/helpdesk/helpdesk.js';
 import { auditTrail } from './modules/audit/auditTrail.js';
 import { auditRouter } from './modules/audit/audit.routes.js';
 import { misRouter } from './modules/mis/mis.routes.js';
@@ -81,6 +88,7 @@ import { insightsRouter } from './modules/insights/insights.routes.js';
 import { localeRouter } from './modules/locale/locale.routes.js';
 import { platformBulkRouter } from './modules/tenants/bulk.routes.js';
 import { publicTenantRouter } from './modules/publicTenant/publicTenant.routes.js';
+import { collegePortalPublicRouter, collegePortalRouter } from './modules/collegePortal/collegePortal.js';
 import { companyAccessRouter } from './modules/companyAccess/companyAccess.routes.js';
 import { institutionRulesRouter } from './modules/admin/institutionRules.routes.js';
 import { intakeRouter } from './modules/students/intake.routes.js';
@@ -91,6 +99,8 @@ import { signupReviewRouter } from './modules/company/signupReview.routes.js';
 import { interviewProcessRouter } from './modules/companyApp/interviewProcess.routes.js';
 import { interviewInviteRouter } from './modules/companyApp/interviewInvite.routes.js';
 import { groupDiscussionRouter } from './modules/companyApp/groupDiscussion.routes.js';
+import { campusReadyRouter, campusTestsRouter } from './modules/campus/campusTests.routes.js';
+import { adminLiveRouter, campusLiveRouter, companyLiveRouter, studentLiveRouter } from './modules/liveSessions/liveSession.routes.js';
 import { companyCodePadRouter, studentCodePadRouter } from './modules/companyApp/codePad.routes.js';
 import { companyCallRouter, studentCallRouter } from './modules/companyApp/call.routes.js';
 import { studentInterviewInviteRouter } from './modules/companyApp/interviewInvite.student.routes.js';
@@ -98,6 +108,7 @@ import { simulationReviewRouter, studentAppRouter } from './modules/studentApp/s
 import { platformActivityRouter } from './modules/admin/platformActivity.routes.js';
 import {
   institutionMockRouter,
+  campusMockRouter,
   platformBaselineRouter,
   studentBaselineRouter,
   studentMockRouter,
@@ -208,6 +219,9 @@ export function createApp(): Express {
     }),
   );
 
+  api.use('/auth/two-factor', twoFactorRouter);
+  // Back from a department's placement cell to the university admin.
+  api.use('/auth/acting', actingUnitLeaveRouter);
   api.use('/auth', authRouter);
   api.use('/notifications', notificationRouter);
   // The rebuilt student app: dashboard and virtual internships.
@@ -222,6 +236,7 @@ export function createApp(): Express {
   // Institution notices. The GET is open to every role - the router decides
   // who a notice was addressed to - and everything that writes is ADMIN only.
   api.use('/notices', noticeRouter);
+  api.use('/help/ask', helpAskRouter);
   api.use('/help', helpRouter);
   api.use('/mail', mailRouter);
   // Before /platform, so the bulk router's own guards apply to its paths.
@@ -230,6 +245,9 @@ export function createApp(): Express {
   api.use('/platform/partner-requests', partnerAdminRouter);
   api.use('/platform/listings', listingsRouter);
   api.use('/platform/reviews', simulationReviewRouter);
+  api.use('/platform/home', homeAdminRouter);
+  api.use('/platform/system', systemRouter);
+  api.use('/platform/helpdesk', helpdeskDeskRouter);
   api.use('/platform/simulations', simulationCheckRouter);
   // Every student and what they are doing, including those on no institution.
   api.use('/platform/activity', platformActivityRouter);
@@ -238,6 +256,7 @@ export function createApp(): Express {
   api.use('/platform/baseline-tests', platformBaselineRouter);
   api.use('/platform/learn', platformLearnRouter);
   api.use('/platform', platformRouter);
+  api.use('/public/college-portals', collegePortalPublicRouter);
   api.use('/public', publicTenantRouter);
   api.use('/public', landingRouter);
   // A student putting themselves on their college's roster, when the
@@ -258,6 +277,7 @@ export function createApp(): Express {
   // Phase 2 - proof of work, preparation and placement-cell tools.
   api.use('/internships', internshipRouter);
   api.use('/grievances', grievanceRouter);
+  api.use('/helpdesk', helpdeskRouter);
   api.use('/audit', auditRouter);
   api.use('/mis', misRouter);
   api.use('/practice', practiceRouter);
@@ -272,6 +292,8 @@ export function createApp(): Express {
   api.use('/network', networkRouter);
   api.use('/insights', insightsRouter);
   api.use('/locale', localeRouter);
+  // The university admin stepping into its own departments' placement cells.
+  api.use('/admin/departments', actingUnitAdminRouter);
   api.use('/admin/colleges', collegesRouter);
   api.use('/admin/companies', companiesRouter);
   api.use('/admin/email', emailRouter);
@@ -291,6 +313,17 @@ export function createApp(): Express {
   // An institution's own mock tests and courses, written by its admin.
   api.use('/admin/mock-tests', institutionMockRouter);
   api.use('/admin/learn', institutionLearnRouter);
+  // A college's own tests, and the tests it sets for its batches.
+  api.use('/campus/tests/library', campusMockRouter);
+  api.use('/campus/tests', campusTestsRouter);
+  api.use('/campus/portal', collegePortalRouter);
+  api.use('/campus/ready', campusReadyRouter);
+  // Live sessions, before the wider routers that share these prefixes.
+  api.use('/company/live-sessions', companyLiveRouter);
+  api.use('/candidate/live-sessions', studentLiveRouter);
+  api.use('/campus/live-sessions', campusLiveRouter);
+  api.use('/admin/live-sessions', adminLiveRouter);
+  api.use('/admin/mail-out', mailOutRouter);
   api.use('/admin', adminRouter);
   api.use('/campus/placements', placementsRouter);
   // College-invited drives. Three doors onto one thing: the cell arranges
