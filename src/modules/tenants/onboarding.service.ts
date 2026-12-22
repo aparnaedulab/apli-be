@@ -297,7 +297,7 @@ export async function saveAcademics(id: string, input: AcademicsInput) {
 }
 
 /** How the wizard lists a course: its active branches, each tied to the master list. */
-const COURSE_SELECT = {
+export const COURSE_SELECT = {
   id: true,
   name: true,
   level: true,

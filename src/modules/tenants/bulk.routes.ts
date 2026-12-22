@@ -7,7 +7,7 @@ import { prisma } from '../../lib/prisma.js';
 import { asWorkbook, workbookUpload } from '../../lib/upload.js';
 import { can } from '../roles/can.js';
 import { requirePlatform } from './tenant.context.js';
-import { addBranchesInBulk, addCoursesInBulk, loadTenant, onboardingState } from './onboarding.service.js';
+import { addBranchesInBulk, addCourse, addCoursesInBulk, COURSE_SELECT, loadTenant, onboardingState } from './onboarding.service.js';
 import { createCollege } from './onboarding.structure.js';
 import {
   branchNamesToAdd,
@@ -15,6 +15,8 @@ import {
   courseRowsFrom,
   previewBranches,
   previewColleges,
+  previewInterests,
+  previewProgrammes,
   readSheet,
   type BulkKind,
 } from './bulk.workbook.js';
@@ -44,9 +46,11 @@ const FILE: Record<BulkKind, string> = {
   branches: 'apli-branches-template.xlsx',
   courses: 'apli-courses-template.xlsx',
   colleges: 'apli-colleges-template.xlsx',
+  programmes: 'apli-university-courses-template.xlsx',
+  interests: 'apli-interests-template.xlsx',
 };
 
-for (const kind of ['branches', 'courses', 'colleges'] as const) {
+for (const kind of ['branches', 'courses', 'colleges', 'programmes', 'interests'] as const) {
   /** GET /api/platform/bulk/<kind>/template - with today's dropdown lists. */
   platformBulkRouter.get(
     `/${kind}/template`,
@@ -198,5 +202,75 @@ platformBulkRouter.post(
       skipped: [...skipped, ...failed].sort((a, b) => a.row - b.row),
       state: await onboardingState(tenantId),
     });
+  }),
+);
+
+/**
+ * POST /api/platform/bulk/programmes/upload - the courses a university runs.
+ *
+ * The commit adds the new courses to the platform's list with the level and
+ * length given, and fills in a level an existing course is missing. It does
+ * not change what the university runs: the courses come back to the
+ * onboarding step, which saves them with the rest of its list.
+ */
+platformBulkRouter.post(
+  '/programmes/upload',
+  can('college:write'),
+  workbookUpload.single('file'),
+  asyncHandler(async (req, res) => {
+    const preview = await previewProgrammes(await readSheet('programmes', uploaded(req)));
+    if (flag(req.query.preview, true)) {
+      res.json({ preview: true, ...preview });
+      return;
+    }
+
+    const ids: string[] = [];
+    for (const r of preview.rows) {
+      if (r.status === 'new') {
+        const { course } = await addCourse({ name: r.course, branchIds: [], level: r.level ?? undefined, years: r.years ?? undefined });
+        ids.push(course.id);
+      } else if (r.status === 'existing' && r.courseId) {
+        // Only a level or length the platform does not have yet; never overwrite one.
+        const c = await prisma.course.findUnique({ where: { id: r.courseId }, select: { level: true, years: true, isActive: true } });
+        const data = {
+          ...(c && !c.level && r.level ? { level: r.level } : {}),
+          ...(c && !c.years && r.years ? { years: r.years } : {}),
+          ...(c && !c.isActive ? { isActive: true } : {}),
+        };
+        if (Object.keys(data).length) await prisma.course.update({ where: { id: r.courseId }, data });
+        ids.push(r.courseId);
+      }
+    }
+    const courses = await prisma.course.findMany({ where: { id: { in: ids } }, select: COURSE_SELECT });
+    res.json({ preview: false, ...preview, courses });
+  }),
+);
+
+/**
+ * POST /api/platform/bulk/interests/upload - skills and interests, one list
+ * for the whole platform. New names are added, removed ones brought back,
+ * and names already on the list left alone.
+ */
+platformBulkRouter.post(
+  '/interests/upload',
+  can('settings:write'),
+  workbookUpload.single('file'),
+  asyncHandler(async (req, res) => {
+    const preview = await previewInterests(await readSheet('interests', uploaded(req)));
+    if (flag(req.query.preview, true)) {
+      res.json({ preview: true, ...preview });
+      return;
+    }
+    let added = 0;
+    for (const r of preview.rows) {
+      if (r.status === 'new') {
+        await prisma.refValue.create({ data: { kind: 'CAREER_INTEREST', value: r.value, position: 0 } });
+        added += 1;
+      } else if (r.status === 'revive' && r.id) {
+        await prisma.refValue.update({ where: { id: r.id }, data: { isActive: true } });
+        added += 1;
+      }
+    }
+    res.json({ preview: false, ...preview, added });
   }),
 );

@@ -25,11 +25,13 @@ import {
   bulkBranchesSchema,
   bulkCoursesSchema,
   identitySchema,
+  supportSchema,
   newBranchSchema,
   newCourseSchema,
   slugSchema,
 } from './onboarding.schemas.js';
 import { helpListSchema, saveTenantHelp, tenantHelp } from '../help/help.service.js';
+import { rulesSchema as grievanceRulesSchema, setRules as setGrievanceRules } from '../grievances/grievance.service.js';
 import { createBatches, createBatchesFromMapping, createCollege, deleteBatch, deleteCollege, updateCollege } from './onboarding.structure.js';
 import {
   completeOptionalStep,
@@ -395,6 +397,49 @@ platformRouter.put(
     // Students is the only part of Features decided so far, so saving it finishes the step.
     await markStepById(req.params.id!, 'features');
     res.json(await onboardingState(req.params.id!));
+  }),
+);
+
+/**
+ * The university's rules, set in onboarding's Features step: what a student,
+ * a company and a grievance get. Any subset; whatever is not sent stays as it
+ * is, so this never touches courses, colleges or modules.
+ */
+const tenantSettingsSchema = z
+  .object({
+    welcomeEmail: z.boolean(),
+    allowSelfJoin: z.boolean(),
+    oneOfferDefault: z.boolean(),
+    academicYearStartMonth: z.number().int().min(1).max(12),
+    responseDays: z
+      .number({ invalid_type_error: 'Choose a number of days.' })
+      .int('Choose a whole number of days.')
+      .min(1, 'At least one day.')
+      .max(30, 'No more than 30 days.'),
+    companyApprovalRequired: z.boolean(),
+    unverifiedCompanyAccess: z.boolean(),
+    grievance: grievanceRulesSchema,
+    support: supportSchema,
+  })
+  .partial()
+  .strict();
+
+/** PUT /api/platform/tenants/:id/settings */
+platformRouter.put(
+  '/tenants/:id/settings',
+  can('college:write'),
+  asyncHandler(async (req, res) => {
+    const id = req.params.id!;
+    await loadTenant(id);
+    const { welcomeEmail, grievance, support, ...rules } = tenantSettingsSchema.parse(req.body ?? {});
+    // An emptied box clears the value rather than keeping the old one.
+    const desk = support
+      ? Object.fromEntries(Object.entries(support).map(([k, v]) => [k, typeof v === 'string' && v.trim() ? v.trim() : null]))
+      : {};
+    const data = { ...rules, ...desk, ...(welcomeEmail !== undefined ? { studentWelcomeEmail: welcomeEmail } : {}) };
+    if (Object.keys(data).length) await prisma.tenant.update({ where: { id }, data });
+    if (grievance) await setGrievanceRules(id, grievance);
+    res.json(await onboardingState(id));
   }),
 );
 

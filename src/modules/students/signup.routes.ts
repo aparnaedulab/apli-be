@@ -243,12 +243,13 @@ const signupSchema = z
     startYear: z.coerce
       .number({ invalid_type_error: 'Pick your batch.' })
       .int()
-      .min(thisYear - 8, 'Pick your batch.')
+      // Alumni sign up too, so a batch can be decades old.
+      .min(thisYear - 50, 'Pick your batch.')
       .max(thisYear + 1, 'Pick your batch.'),
     graduationYear: z.coerce
       .number({ invalid_type_error: 'Pick your batch.' })
       .int()
-      .min(thisYear - 1, 'Pick the year you finish your course.')
+      .min(thisYear - 49, 'Pick the year you finish your course.')
       .max(thisYear + 7, 'Pick the year you finish your course.'),
     agree: z.literal(true, { errorMap: () => ({ message: 'Agree to the terms to create your account.' }) }),
   })

@@ -17,7 +17,8 @@ import { collegeInputSchema, type CollegeInput } from './onboarding.schemas.js';
  * commit then does exactly what the preview showed.
  */
 
-export type BulkKind = 'branches' | 'courses' | 'colleges';
+/** `programmes`: the courses one university runs, with each course's level and length. */
+export type BulkKind = 'branches' | 'courses' | 'colleges' | 'programmes' | 'interests';
 
 /** Rows a dropdown is copied down to. More than one upload of this is unusual. */
 const TEMPLATE_ROWS = 500;
@@ -33,6 +34,8 @@ export const DATA_SHEET: Record<BulkKind, string> = {
   branches: 'Branches',
   courses: 'Courses',
   colleges: 'Colleges',
+  programmes: 'Courses',
+  interests: 'Interests',
 };
 
 interface Column {
@@ -44,6 +47,22 @@ interface Column {
   /** Name of a column on the hidden Lists sheet that feeds this column's dropdown. */
   list?: string;
 }
+
+/** How a level reads in a sheet, and back. */
+export const LEVEL_LABELS = { DIPLOMA: 'Diploma', UG: 'Undergraduate', PG: 'Postgraduate', PHD: 'PhD' } as const;
+export type StudyLevelKey = keyof typeof LEVEL_LABELS;
+const LEVEL_BY_TEXT: Record<string, StudyLevelKey> = {
+  diploma: 'DIPLOMA',
+  undergraduate: 'UG',
+  ug: 'UG',
+  graduate: 'UG',
+  postgraduate: 'PG',
+  pg: 'PG',
+  phd: 'PHD',
+  doctorate: 'PHD',
+};
+/** Usual length when a sheet leaves Years blank. */
+const USUAL_YEARS: Record<StudyLevelKey, number> = { DIPLOMA: 3, UG: 3, PG: 2, PHD: 4 };
 
 const AFFILIATION_LABELS = {
   THIS_UNIVERSITY: 'This university',
@@ -97,6 +116,38 @@ const COLUMNS: Record<BulkKind, Column[]> = {
     { header: 'Officer Name', key: 'officerName', width: 22, note: 'The placement officer to invite. Optional.' },
     { header: 'Officer Email', key: 'officerEmail', width: 30, note: 'They get an invitation to set their own password. Optional.' },
   ],
+  programmes: [
+    {
+      header: 'Course',
+      key: 'course',
+      width: 34,
+      required: true,
+      note: 'Pick from the dropdown - every course already on the platform - or type a new one. One course per row.',
+      list: 'Courses',
+    },
+    {
+      header: 'Level',
+      key: 'level',
+      width: 18,
+      note: 'Needed for a new course. A course already on the platform keeps its own level.',
+      list: 'Levels',
+    },
+    {
+      header: 'Years',
+      key: 'years',
+      width: 10,
+      note: 'How many years the course runs, 1 to 7. Left blank, the usual length for its level.',
+    },
+  ],
+  interests: [
+    {
+      header: 'Interest',
+      key: 'value',
+      width: 40,
+      required: true,
+      note: 'One field of work per row, e.g. Marketing, Data Analytics, Law. Students pick up to three at sign-up.',
+    },
+  ],
 };
 
 const EXAMPLES: Record<BulkKind, string[][]> = {
@@ -123,6 +174,12 @@ const EXAMPLES: Record<BulkKind, string[][]> = {
       'officer@demo-college.example',
     ],
     ['Demo College of Commerce', 'DCC', 'Demo City', 'Maharashtra', '', 'Autonomous', '', '', '', '', '', ''],
+  ],
+  interests: [['Marketing'], ['Data Analytics'], ['Human Resources']],
+  programmes: [
+    ['B.Tech', 'Undergraduate', '4'],
+    ['MBA', 'Postgraduate', '2'],
+    ['Diploma in Demo Studies', 'Diploma', '3'],
   ],
 };
 
@@ -152,6 +209,20 @@ const HELP: Record<BulkKind, [string, string][]> = {
     ['h', 'What happens on upload'],
     ['p', 'You see a preview first, and nothing is saved until you confirm. Each row is checked on its own; rows with a problem are listed with the row number and the reason, and are skipped. Fix them and upload just those rows again.'],
   ],
+  programmes: [
+    ['h', 'The courses this university runs'],
+    ['p', 'Fill in the "Courses" sheet, one course per row, then upload the file.'],
+    ['p', 'The Course column offers every course already on the platform, so it is spelt one way everywhere. A course that is not there can be typed in: give it a Level, and Years if it is not the usual length.'],
+    ['h', 'What happens on upload'],
+    ['p', 'You see a preview first, and nothing is saved until you confirm. A course already on the platform keeps its own level and length. A new course is added to the platform with the level and years given. The courses then appear in the university\'s list; save that step to keep them.'],
+  ],
+  interests: [
+    ['h', 'Skills and interests'],
+    ['p', 'Fill in the "Interests" sheet, one field of work per row, then upload the file. Students pick up to three of these when they sign up.'],
+    ['p', 'This is one list for the whole platform: what you add here is offered to every university\'s students.'],
+    ['h', 'What happens on upload'],
+    ['p', 'You see a preview first, and nothing is saved until you confirm. A name already on the list (in any letter case) is left as it is; one that was removed before is brought back.'],
+  ],
 };
 
 function styleHeader(row: ExcelJS.Row, columns: Column[]): void {
@@ -167,7 +238,7 @@ function styleHeader(row: ExcelJS.Row, columns: Column[]): void {
 
 /** The values each dropdown offers, read fresh. */
 async function listValues(): Promise<Record<string, string[]>> {
-  const [branches, types, states, naac] = await Promise.all([
+  const [branches, types, states, naac, courses] = await Promise.all([
     prisma.branch.findMany({ where: { isActive: true }, orderBy: { name: 'asc' }, select: { name: true } }),
     prisma.collegeType.findMany({ where: { isActive: true }, orderBy: { name: 'asc' }, select: { name: true } }),
     prisma.refValue.findMany({
@@ -180,8 +251,11 @@ async function listValues(): Promise<Record<string, string[]>> {
       orderBy: [{ position: 'asc' }, { value: 'asc' }],
       select: { value: true },
     }),
+    prisma.course.findMany({ where: { isActive: true }, orderBy: { name: 'asc' }, select: { name: true } }),
   ]);
   return {
+    Courses: courses.map((c) => c.name),
+    Levels: Object.values(LEVEL_LABELS),
     Branches: branches.map((b) => b.name),
     Types: types.map((t) => t.name),
     States: states.map((s) => s.value),
@@ -278,7 +352,8 @@ export async function buildTemplate(kind: BulkKind): Promise<ExcelJS.Buffer> {
           type: 'list',
           allowBlank: true,
           formulae: [formula],
-          showErrorMessage: true,
+          // A new course may be typed over the course dropdown: no complaint, the preview checks it.
+          showErrorMessage: col.list !== 'Courses',
           errorStyle: strict ? 'stop' : 'warning',
           errorTitle: `Not on the ${col.list.toLowerCase()} list`,
           error: strict
@@ -349,6 +424,18 @@ const ALIASES: Record<BulkKind, Record<string, string>> = {
     officeremail: 'officerEmail',
     tpoemail: 'officerEmail',
   },
+  programmes: {
+    course: 'course',
+    coursename: 'course',
+    programme: 'course',
+    program: 'course',
+    level: 'level',
+    studylevel: 'level',
+    years: 'years',
+    duration: 'years',
+    durationyears: 'years',
+  },
+  interests: { interest: 'value', interests: 'value', skill: 'value', field: 'value', name: 'value', value: 'value' },
 };
 
 export interface SheetRow {
@@ -592,6 +679,125 @@ export async function previewColleges(rows: SheetRow[]) {
       valid: out.filter((r) => r.status === 'valid').length,
       invalid: out.filter((r) => r.status === 'invalid').length,
       officers: out.filter((r) => r.status === 'valid' && r.input.officerEmail).length,
+    },
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* The courses one university runs                                             */
+/* -------------------------------------------------------------------------- */
+
+export type ProgrammePreviewRow =
+  | {
+      row: number;
+      course: string;
+      status: 'existing' | 'new';
+      courseId: string | null;
+      level: StudyLevelKey | null;
+      years: number | null;
+    }
+  | { row: number; course: string; status: 'invalid'; problems: string[] };
+
+/**
+ * Each row against the platform's course list. A course already there keeps
+ * its own level and length (they are shared by every university); one with
+ * no level yet takes the sheet's. A new course needs a level.
+ */
+export async function previewProgrammes(rows: SheetRow[]) {
+  const catalogue = await prisma.course.findMany({ select: { id: true, name: true, level: true, years: true } });
+  const byName = new Map(catalogue.map((c) => [c.name.toLowerCase(), c]));
+  const seen = new Map<string, number>();
+
+  const out: ProgrammePreviewRow[] = rows.map(({ row, values }) => {
+    const course = (values.course ?? '').trim();
+    const problems: string[] = [];
+    if (course.length < 2) problems.push('Enter the course name.');
+    if (course.length > 80) problems.push('Keep the course name under 80 characters.');
+
+    const levelText = norm(values.level ?? '');
+    const level = levelText ? LEVEL_BY_TEXT[levelText] : undefined;
+    if (levelText && !level) problems.push('Level must be Diploma, Undergraduate, Postgraduate or PhD.');
+
+    let years: number | null = null;
+    if (values.years) {
+      const n = Number(values.years);
+      if (!Number.isInteger(n) || n < 1 || n > 7) problems.push('Years must be a whole number from 1 to 7.');
+      else years = n;
+    }
+
+    const key = course.toLowerCase();
+    if (course && seen.has(key)) problems.push(`Same course as row ${seen.get(key)}.`);
+    else if (course) seen.set(key, row);
+
+    const known = byName.get(key);
+    if (!known && course && !level && problems.length === 0) problems.push('A new course needs its Level.');
+
+    if (problems.length) return { row, course, status: 'invalid' as const, problems };
+    if (known) {
+      return {
+        row,
+        course: known.name,
+        status: 'existing' as const,
+        courseId: known.id,
+        level: (known.level as StudyLevelKey | null) ?? level ?? null,
+        years: known.years ?? years ?? (known.level ?? level ? USUAL_YEARS[(known.level ?? level) as StudyLevelKey] : null),
+      };
+    }
+    return { row, course, status: 'new' as const, courseId: null, level: level!, years: years ?? USUAL_YEARS[level!] };
+  });
+
+  const valid = out.filter((r) => r.status !== 'invalid').length;
+  return {
+    rows: out,
+    summary: {
+      rows: out.length,
+      existing: out.filter((r) => r.status === 'existing').length,
+      new: out.filter((r) => r.status === 'new').length,
+      invalid: out.length - valid,
+    },
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Skills and interests - one list for the platform                            */
+/* -------------------------------------------------------------------------- */
+
+export type InterestPreviewRow =
+  | { row: number; value: string; status: 'new' | 'revive' | 'exists'; id: string | null }
+  | { row: number; value: string; status: 'invalid'; problems: string[] };
+
+/** Each row against the interests list: new, already there, or removed before and coming back. */
+export async function previewInterests(rows: SheetRow[]) {
+  const list = await prisma.refValue.findMany({
+    where: { kind: 'CAREER_INTEREST' },
+    select: { id: true, value: true, isActive: true },
+  });
+  const byName = new Map(list.map((v) => [v.value.toLowerCase(), v]));
+  const seen = new Map<string, number>();
+
+  const out: InterestPreviewRow[] = rows.map(({ row, values }) => {
+    const value = (values.value ?? '').trim();
+    const problems: string[] = [];
+    if (value.length < 2) problems.push('Type at least two letters.');
+    if (value.length > 80) problems.push('Keep it under 80 characters.');
+    const key = value.toLowerCase();
+    if (value && seen.has(key)) problems.push(`Same as row ${seen.get(key)}.`);
+    else if (value) seen.set(key, row);
+    if (problems.length) return { row, value, status: 'invalid' as const, problems };
+
+    const known = byName.get(key);
+    if (!known) return { row, value, status: 'new' as const, id: null };
+    return { row, value: known.value, status: known.isActive ? ('exists' as const) : ('revive' as const), id: known.id };
+  });
+
+  return {
+    rows: out,
+    summary: {
+      rows: out.length,
+      new: out.filter((r) => r.status === 'new').length,
+      revive: out.filter((r) => r.status === 'revive').length,
+      exists: out.filter((r) => r.status === 'exists').length,
+      invalid: out.filter((r) => r.status === 'invalid').length,
     },
   };
 }

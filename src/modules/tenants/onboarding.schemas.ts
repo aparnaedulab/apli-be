@@ -84,6 +84,15 @@ const phone = z
   .refine((v) => v === '' || /^\+?[0-9][0-9\s-]{6,20}$/.test(v), 'Enter a phone number, for example +91 90000 00000.')
   .optional();
 
+/** The help desk students and colleges see: set on its own onboarding step. */
+export const supportSchema = z.object({
+  supportEmail: z.string().trim().toLowerCase().email('Enter a valid email address.').optional().or(z.literal('')),
+  supportPhone: phone,
+  supportAltPhone: phone,
+  supportWhatsapp: phone,
+  officeHours: blank(120),
+});
+
 export const identitySchema = z.object({
   name: z.string().trim().min(3, 'Enter the institution’s name.').max(200),
   shortName: blank(40),
